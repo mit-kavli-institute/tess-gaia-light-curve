@@ -267,6 +267,62 @@ def get_default_epsf_flux_mask(
     return unusable | (flux < 0.8 * np.median(usable_flux))
 
 
+EPSF_FIT_RANK_TOLERANCE = float(np.finfo(np.float64).eps)
+"""
+Smallest ratio of the fit matrix's smallest to largest singular value for an ePSF fit to count as
+full rank: machine precision, the default of the rank-revealing solver in the original TGLC package.
+"""
+
+
+def solve_least_squares(augmented_matrix):
+    """
+    Solve a least-squares problem `min |A x - b|`, or report that `A` is rank deficient.
+
+    The matrix is reduced by an unpivoted QR factorization to its small triangular factor, whose
+    singular value decomposition then gives both the solution and the singular values of `A`.
+    Unlike solving the normal equations `A.T A x = A.T b`, this does not square the condition
+    number of `A`, and it finds a rank-deficient `A` rather than returning whatever the
+    factorization of a singular matrix produced.
+
+    Works on numpy or cupy arrays; the result is on the same device as the input.
+
+    Parameters
+    ----------
+    augmented_matrix : array
+        `(m, n + 1)` array holding `A` in its first `n` columns and `b` in its last.
+
+    Returns
+    -------
+    solution : array
+        `(n,)` least-squares solution. All NaN if `A` has fewer rows than columns, has a non-finite
+        entry, or is rank deficient: its smallest singular value is at most
+        `EPSF_FIT_RANK_TOLERANCE` times its largest.
+    """
+    if HAS_CUPY:
+        import cupy as cp
+
+        xp = cp.get_array_module(augmented_matrix)
+    else:
+        xp = np
+    n_rows, n_parameters = augmented_matrix.shape[0], augmented_matrix.shape[1] - 1
+    failed = xp.full(n_parameters, np.nan)
+    if n_rows < n_parameters:
+        return failed
+
+    # The triangular factor of [A | b] holds A's factor R in its leading block and Q.T @ b in its
+    # last column, so Q itself is never formed.
+    triangular = xp.linalg.qr(augmented_matrix, mode="r")
+    if not xp.isfinite(triangular).all():
+        return failed
+    try:
+        u, singular_values, vh = xp.linalg.svd(triangular[:n_parameters, :n_parameters])
+    except np.linalg.LinAlgError:
+        return failed
+    if not singular_values[-1] > EPSF_FIT_RANK_TOLERANCE * singular_values[0]:
+        return failed
+    return vh.T @ ((u.T @ triangular[:n_parameters, n_parameters]) / singular_values)
+
+
 def fit_epsf(
     design_matrix: np.ndarray,
     flux: np.ndarray,
@@ -280,8 +336,8 @@ def fit_epsf(
     """
     Find the best-fit ePSF parameters given a design matrix and observed flux values.
 
-    Uses `xp.linalg.lstsq` where `xp` is numpy or cupy depending on the whether `design_matrix` is
-    on the CPU or GPU.
+    The weighted least-squares problem is solved by :func:`solve_least_squares`, on the CPU or the
+    GPU depending on whether `design_matrix` is a numpy or a cupy array.
 
     Parameters
     ----------
@@ -311,7 +367,9 @@ def fit_epsf(
     Returns
     -------
     epsf_parameters : array
-        Array of best-fit ePSF parameters. All NaN if the mask leaves no pixel to fit.
+        Array of best-fit ePSF parameters. All NaN if the mask leaves no pixel to fit, or if the
+        pixels and regularization left can't determine every parameter (a rank-deficient fit), as
+        in the original TGLC package.
     """
     if flux_mask is None:
         flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask, saturation_level)
@@ -338,23 +396,13 @@ def fit_epsf(
         # Only the regularization rows are left: they would return a PSF of zeros.
         return xp.full(design_matrix.shape[1], np.nan)
 
-    A = design_matrix[unmasked] * uncertainty_scale[:, np.newaxis]
-    b = observed_vector * uncertainty_scale
-
-    try:
-        # Solve the normal equation instead of running a least squares fit directly. This is much
-        # faster because `alpha` is the size of the number of dimensions of the PSF model, which is
-        # much smaller than the number of dimensions of the observed flux. In the usual case, this
-        # amounts to solving a 535-dimesnional linear equation instead of running a least squares
-        # fit on a 23029x535 matrix.
-        # Using the normal equation is valid because A has *many* more rows than columns, so the
-        # chance that A has linearly dependent columns is negligible.
-        alpha = A.T @ A
-        beta = A.T @ b
-        return xp.linalg.solve(alpha, beta)
-    except xp.linalg.LinAlgError:
-        # Just in case - this is useful eg for testing
-        return xp.linalg.lstsq(A, b)[0]
+    # [A | b] with each row scaled by its weight, built in place to hold the tall matrix once
+    n_parameters = design_matrix.shape[1]
+    augmented_matrix = xp.empty((int(unmasked.sum()), n_parameters + 1), dtype=np.float64)
+    augmented_matrix[:, :n_parameters] = design_matrix[xp.asarray(unmasked)]
+    augmented_matrix[:, n_parameters] = xp.asarray(observed_vector)
+    augmented_matrix *= xp.asarray(uncertainty_scale)[:, np.newaxis]
+    return solve_least_squares(augmented_matrix)
 
 
 def fit_epsf_for_source(
@@ -388,7 +436,7 @@ def fit_epsf_for_source(
     epsf : array
         2D array where first dimension corresponds to cadences in `source` and second dimension
         contains the best-fit ePSF parameters per cadence. Cadences that are skipped (see Notes) or
-        whose fit raises a linear algebra error are rows of NaN.
+        whose fit is rank deficient are rows of NaN.
 
     Notes
     -----

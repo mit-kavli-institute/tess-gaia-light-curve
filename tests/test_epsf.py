@@ -8,11 +8,13 @@ import pytest
 from tglc.epsf import (
     EPSF,
     EPSF_BACKGROUND_COLUMNS,
+    EPSF_FIT_RANK_TOLERANCE,
     fit_epsf,
     fit_epsf_for_source,
     get_default_epsf_flux_mask,
     get_xy_coordinates_centered_at_zero,
     make_tglc_design_matrix,
+    solve_least_squares,
 )
 from tglc.utils._optional_deps import HAS_CUPY
 
@@ -118,6 +120,16 @@ def test_make_tglc_design_matrix_models_image():
     np.testing.assert_equal(modeled_image, ones_around_star)
 
 
+def _strap_mask(image_shape: tuple[int, int]) -> np.ndarray:
+    """Background strap weights that vary from column to column, as the real ones do.
+
+    A constant (or zero) mask would make the strap background columns copies of the plain
+    background columns (or empty), and the fit rank deficient.
+    """
+    profile = 1 + 0.02 * np.sin(1.7 * np.arange(image_shape[1])) ** 2
+    return np.tile(profile, (image_shape[0], 1))
+
+
 def test_fit_epsf():
     # Actual expected values
     image_shape = (150, 150)
@@ -126,7 +138,7 @@ def test_fit_epsf():
     star_positions = np.array([[10, 10]])
     star_flux_ratios = np.array([1])
     star_flux_ratios = 1 - np.arange(len(star_positions)) / (len(star_positions) * 0.9)
-    background_strap_mask = np.zeros(image_shape)
+    background_strap_mask = _strap_mask(image_shape)
     edge_compression_scale_factor = 1e-4
 
     design_matrix, regularization_extension_size = make_tglc_design_matrix(
@@ -176,7 +188,7 @@ def test_fit_epsf_with_cupy_design_matrix():
     star_positions = np.array([[10, 10]])
     star_flux_ratios = np.array([1])
     star_flux_ratios = 1 - np.arange(len(star_positions)) / (len(star_positions) * 0.9)
-    background_strap_mask = np.zeros(image_shape)
+    background_strap_mask = _strap_mask(image_shape)
     edge_compression_scale_factor = 1e-4
 
     design_matrix, regularization_extension_size = make_tglc_design_matrix(
@@ -392,6 +404,117 @@ def test_fit_epsf_for_source_skips_non_positive_median_cadences(
 
 
 # ---------------------------------------------------------------------
+# Least-squares solver
+# ---------------------------------------------------------------------
+
+
+def _normal_equation_solution(matrix, values):
+    """The solve `fit_epsf` used before: LU factorization of the normal equations."""
+    return np.linalg.solve(matrix.T @ matrix, matrix.T @ values)
+
+
+@st.composite
+def _least_squares_problems(draw):
+    n_parameters = draw(st.integers(1, 6))
+    n_rows = draw(st.integers(n_parameters, 12))
+    rng = np.random.default_rng(draw(st.integers(0, 2**32 - 1)))
+    # Columns of very different sizes, like the weighted ePSF and background columns
+    matrix = rng.normal(size=(n_rows, n_parameters)) * 10 ** rng.uniform(-3, 3, n_parameters)
+    return matrix, rng.normal(size=n_rows)
+
+
+@given(_least_squares_problems())
+def test_solve_least_squares_matches_lstsq(problem):
+    matrix, values = problem
+    expected, _, rank, singular_values = np.linalg.lstsq(matrix, values, rcond=None)
+    if rank < matrix.shape[1] or singular_values[-1] < 1e-8 * singular_values[0]:
+        return  # too close to rank deficient for the two to agree to the tolerance below
+
+    solution = solve_least_squares(np.column_stack((matrix, values)))
+
+    np.testing.assert_allclose(solution, expected, rtol=1e-6, atol=1e-9 * np.abs(expected).max())
+
+
+def test_solve_least_squares_keeps_accuracy_the_normal_equations_lose():
+    """With condition number 1e9 the normal equations' is 1e18: beyond double precision."""
+    rng = np.random.default_rng(4)
+    orthogonal_rows, _ = np.linalg.qr(rng.normal(size=(60, 8)))
+    orthogonal_columns, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+    matrix = orthogonal_rows * np.logspace(0, -9, 8) @ orthogonal_columns.T
+    truth = rng.normal(size=8)
+    values = matrix @ truth
+
+    solution = solve_least_squares(np.column_stack((matrix, values)))
+
+    np.testing.assert_allclose(solution, truth, rtol=1e-5)
+    assert np.abs(_normal_equation_solution(matrix, values) - truth).max() > 1e-2
+
+
+@pytest.mark.parametrize("case", ["duplicate_column", "zero_column", "too_few_rows", "nan", "inf"])
+def test_solve_least_squares_is_nan_for_rank_deficient_or_non_finite_matrix(case):
+    rng = np.random.default_rng(8)
+    matrix = rng.normal(size=(20, 5))
+    values = rng.normal(size=20)
+    if case == "duplicate_column":
+        matrix[:, 3] = matrix[:, 1]
+    elif case == "zero_column":
+        matrix[:, 2] = 0.0
+    elif case == "too_few_rows":
+        matrix, values = matrix[:4], values[:4]
+    elif case == "nan":
+        matrix[7, 0] = np.nan
+    else:
+        values[3] = np.inf
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        solution = solve_least_squares(np.column_stack((matrix, values)))
+
+    assert solution.shape == (5,)
+    assert np.isnan(solution).all()
+
+
+def test_solve_least_squares_rank_tolerance_is_machine_precision():
+    assert EPSF_FIT_RANK_TOLERANCE == np.finfo(np.float64).eps
+    values = np.ones(3)
+
+    def solve_with_smallest_singular_value(smallest):
+        return solve_least_squares(np.column_stack((np.diag([1.0, 0.5, smallest]), values)))
+
+    np.testing.assert_allclose(solve_with_smallest_singular_value(1e-12), [1.0, 2.0, 1e12])
+    assert np.isnan(solve_with_smallest_singular_value(1e-17)).all()
+
+
+def test_solve_least_squares_square_and_exactly_determined():
+    matrix = np.array([[2.0, 1.0], [1.0, 3.0]])
+
+    np.testing.assert_allclose(
+        solve_least_squares(np.column_stack((matrix, matrix @ [1.5, -2.0]))), [1.5, -2.0]
+    )
+
+
+def test_fit_epsf_with_rank_deficient_design_matrix_is_nan():
+    """A strap mask of zeros leaves the three strap background columns empty.
+
+    The normal equations then have no unique solution. As in the original package the cadence
+    gets no fit, rather than whichever solution a factorization happens to return.
+    """
+    image_shape = (12, 12)
+    design_matrix, regularization_extension_size = make_tglc_design_matrix(
+        image_shape, (3, 3), 1, np.array([[5.0, 5.0]]), np.array([1.0]), np.zeros(image_shape), 1e-4
+    )
+    flux = np.ones(image_shape)
+    flux[4:7, 4:7] += 1.0
+
+    result = fit_epsf(
+        design_matrix, flux, np.zeros(image_shape, dtype=bool), 1.4, regularization_extension_size
+    )
+
+    assert result.shape == (design_matrix.shape[1],)
+    assert np.isnan(result).all()
+
+
+# ---------------------------------------------------------------------
 # fit_epsf masking behavior
 # ---------------------------------------------------------------------
 
@@ -399,7 +522,13 @@ def test_fit_epsf_for_source_skips_non_positive_median_cadences(
 def _small_fit_problem():
     image_shape = (12, 12)
     design_matrix, regularization_extension_size = make_tglc_design_matrix(
-        image_shape, (3, 3), 1, np.array([[5.0, 5.0]]), np.array([1.0]), np.zeros(image_shape), 1e-4
+        image_shape,
+        (3, 3),
+        1,
+        np.array([[5.0, 5.0]]),
+        np.array([1.0]),
+        _strap_mask(image_shape),
+        1e-4,
     )
     flux = np.ones(image_shape)
     flux[4:7, 4:7] += 1.0
