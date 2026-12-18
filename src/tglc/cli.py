@@ -93,6 +93,14 @@ _general_options.add_argument(
     'directory called "tglc-data", or the working directory if no "tglc-data" directory is found.',
 )
 
+_general_options.add_argument(
+    "--timing-file",
+    type=Path,
+    help="File to append per-cutout timing records to, one JSON object per line: seconds per stage "
+    "and the split between computation and file I/O. Used by the epsfs and lightcurves commands, "
+    "which log a timing summary per CCD either way.",
+)
+
 _logging_options = command_base_parser.add_argument_group("Logging Options")
 _logging_options.add_argument(
     "--debug", action="store_true", help="Output debug-level logs (default=info-level logs)"

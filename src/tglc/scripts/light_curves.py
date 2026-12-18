@@ -9,12 +9,19 @@ from functools import partial
 import logging
 from pathlib import Path
 import re
+import time
 
 from tglc.ffi import FFICutout
 from tglc.io import read_cutout_fits, read_epsf_fits
 from tglc.light_curve import generate_light_curves
 from tglc.utils.manifest import Manifest
 from tglc.utils.mapping import iterate_with_progress_bar, pool_map_if_multiprocessing
+from tglc.utils.timing import (
+    CutoutTiming,
+    StageTimer,
+    append_timing_records,
+    summarize_timings,
+)
 
 
 logger = logging.getLogger()
@@ -96,7 +103,7 @@ def read_source_and_epsf_and_save_light_curves(
     replace: bool,
     tic_ids: list[int] | None = None,
     max_magnitude: float | None = None,
-) -> list[int]:
+) -> tuple[list[int], CutoutTiming]:
     """
     Read an :class:`FFICutout` FITS file and its matching ePSF FITS file, and extract and save
     light curves.
@@ -110,27 +117,49 @@ def read_source_and_epsf_and_save_light_curves(
     can report requested targets that never produced one. A requested target in this cutout's TIC
     catalog is excluded if it has no matching Gaia row or sits too close to a cutout edge. Empty
     when no TIC IDs were requested.
+
+    Also returns the timing of this cutout. Its stages are `"read"` (the cutout and ePSF files),
+    `"extract"` (everything `generate_light_curves` does, which includes loading the spacecraft
+    ephemeris and modelling the cutout before the first target) and `"write"` (the light curve
+    files).
     """
     source_file, epsf_file = source_and_epsf_files
-    source: FFICutout = read_cutout_fits(source_file)
-    epsf = read_epsf_fits(epsf_file)
+    timing = CutoutTiming(step="lightcurves", name=source_file.name)
+    start = time.perf_counter()
+    timer = StageTimer()
+    with timer.stage("read"):
+        source: FFICutout = read_cutout_fits(source_file)
+        epsf = read_epsf_fits(epsf_file)
     requested_tic_ids = set(tic_ids) if tic_ids is not None else set()
     produced_tic_ids = []
-    for light_curve in generate_light_curves(
+    light_curves = generate_light_curves(
         source, epsf, manifest.ephemerides_directory, tic_ids, max_magnitude
-    ):
+    )
+    while True:
+        with timer.stage("extract"):
+            light_curve = next(light_curves, None)
+        if light_curve is None:
+            break
         tic_id = light_curve.meta["tic_id"]
         if tic_id in requested_tic_ids:
             produced_tic_ids.append(tic_id)
         manifest.tic_id = tic_id
         if replace or not manifest.light_curve_file.is_file():
-            light_curve.write_hdf5(manifest.light_curve_file)
+            with timer.stage("write"):
+                light_curve.write_hdf5(manifest.light_curve_file)
+            timing.bytes_written += manifest.light_curve_file.stat().st_size
+            timing.products += 1
         else:
             logger.debug(
                 f"Light curve file {manifest.light_curve_file.resolve()} exists and will not be"
                 " overwritten"
             )
-    return produced_tic_ids
+    timing.total_seconds = time.perf_counter() - start
+    timing.stage_seconds = timer.seconds
+    timing.stage_calls = timer.calls
+    timing.bytes_read = source_file.stat().st_size + epsf_file.stat().st_size
+    timing.cadences = source.flux.shape[0]
+    return produced_tic_ids, timing
 
 
 def make_light_curves_main(args: argparse.Namespace):
@@ -184,7 +213,9 @@ def make_light_curves_main(args: argparse.Namespace):
             tic_ids=requested_tic_ids,
             max_magnitude=args.light_curve_max_magnitude,
         )
-        for cutout_produced_tic_ids in iterate_with_progress_bar(
+        timings = []
+        start = time.perf_counter()
+        for cutout_produced_tic_ids, timing in iterate_with_progress_bar(
             pool_map_if_multiprocessing(
                 save_light_curves_with_argparse_args,
                 ccd_source_and_epsf_files,
@@ -196,6 +227,11 @@ def make_light_curves_main(args: argparse.Namespace):
             total=len(ccd_source_and_epsf_files),
         ):
             produced_tic_ids.update(cutout_produced_tic_ids)
+            timings.append(timing)
+            if args.timing_file is not None:
+                append_timing_records(args.timing_file, [timing])
+        summary = summarize_timings(timings, time.perf_counter() - start, args.nprocs)
+        logger.info(f"Timing of light curves for {camera}-{ccd}: {summary}")
 
     if requested_tic_ids is not None:
         missing_tic_ids = [tic_id for tic_id in requested_tic_ids if tic_id not in produced_tic_ids]
