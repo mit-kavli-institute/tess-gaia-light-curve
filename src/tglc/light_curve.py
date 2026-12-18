@@ -22,11 +22,13 @@ from tglc.epsf import EPSF
 from tglc.ffi import FFICutout
 from tglc.photometry.aperture import get_normalized_aperture_photometry
 from tglc.photometry.psf import (
-    PSF_FIT_SATURATION_DILATION,
-    PSF_FIT_SATURATION_RATE,
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
     get_template_total,
+)
+from tglc.pixel_quality import (
+    FIT_SATURATION_DILATION,
+    get_fit_saturation_level,
     get_unusable_pixel_mask,
 )
 from tglc.utils.constants import (
@@ -365,7 +367,7 @@ def get_unusable_pixel_mask_for_window(
     """
     Per-cadence mask of the pixels in a window that a PSF fit should leave out.
 
-    `tglc.photometry.psf.get_unusable_pixel_mask` for a window of a larger image. Saturated pixels
+    `tglc.pixel_quality.get_unusable_pixel_mask` for a window of a larger image. Saturated pixels
     next to the window count: the mask is the one made for the whole image, cropped to the window.
 
     Parameters
@@ -382,7 +384,7 @@ def get_unusable_pixel_mask_for_window(
     unusable : array
         Boolean mask with shape `(t, *window.shape)`.
     """
-    margin = PSF_FIT_SATURATION_DILATION
+    margin = FIT_SATURATION_DILATION
     bottom, left = max(window.bottom - margin, 0), max(window.left - margin, 0)
     top, right = window.top + margin, window.right + margin
     # Copy the window out of the image cube first: the mask reads it several times, and each pass
@@ -577,7 +579,7 @@ def generate_light_curves(
     normalization_quality_flags = np.array(source.quality) | high_background_points
     bad_pixels = np.ma.getmaskarray(source.mask)
     exposure_time = source.exposure * u.second
-    psf_fit_saturation_level = (PSF_FIT_SATURATION_RATE * exposure_time).to_value(u.electron)
+    psf_fit_saturation_level = get_fit_saturation_level(source.exposure)
 
     # These are used for all light curves
     model_background = get_background_model(epsf, design_matrix, source.flux.shape[1:])

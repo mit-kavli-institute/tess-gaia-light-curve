@@ -9,6 +9,7 @@ import astropy.units as u
 from numba import jit
 import numpy as np
 
+from tglc.pixel_quality import get_fit_saturation_level, get_unusable_pixel_mask
 from tglc.utils._optional_deps import HAS_CUPY
 from tglc.utils.constants import convert_tess_magnitude_to_tess_flux
 
@@ -224,36 +225,46 @@ def make_tglc_design_matrix(
     return design_matrix, regularization_extension_size
 
 
-def get_default_epsf_flux_mask(flux: np.ndarray, base_flux_mask: np.ndarray) -> np.ndarray:
+def get_default_epsf_flux_mask(
+    flux: np.ndarray, base_flux_mask: np.ndarray, saturation_level: float | None = None
+) -> np.ndarray:
     """
-    Default pixel mask used by :func:`fit_epsf`: the base mask plus dim pixels.
+    Default pixel mask used by :func:`fit_epsf`: unusable pixels plus dim pixels.
 
-    Pixels dimmer than 0.8 times the (NaN-ignoring) median flux are masked in addition to the
-    pixels flagged in `base_flux_mask`, discarding roughly the sky-dominated portion of the image
-    from the fit.
+    As in `fit_psf` of the original TGLC package, a pixel is left out of the fit if it is
+
+    - flagged in `base_flux_mask`,
+    - unusable in this cadence: not finite, exactly zero, or saturated or next to a saturated
+      pixel (`tglc.pixel_quality.get_unusable_pixel_mask`), or
+    - dimmer than 0.8 times the median of the pixels the first two rules leave, which discards
+      roughly the sky-dominated portion of the image.
 
     Parameters
     ----------
     flux : array
         2D array of observed flux values for one cadence.
     base_flux_mask : array[bool]
-        2D mask array indicating bad (e.g., saturated) pixels.
+        2D mask array indicating pixels that are bad in every cadence.
+    saturation_level : float | None
+        Level in the units of `flux` at or above which a pixel is saturated; see
+        `tglc.pixel_quality.get_fit_saturation_level`. By default no pixel counts as saturated.
 
     Returns
     -------
     flux_mask : array[bool]
-        2D boolean mask of pixels to exclude from the fit.
+        2D boolean mask of pixels to exclude from the fit. Every pixel is masked if none is
+        usable.
 
     Notes
     -----
-    NaN flux pixels are *not* masked by the brightness cut (``NaN < x`` is False); they are
-    excluded from the median by ``nanmedian`` but remain unmasked, so a NaN pixel propagates
-    into the fit's normal equations (historical behavior).
-
-    Works on numpy or cupy inputs: ``np.nanmedian`` dispatches to cupy via the array-function
+    Works on numpy or cupy inputs: ``np.median`` dispatches to cupy via the array-function
     protocol, and the element-wise operators are array-module-agnostic.
     """
-    return base_flux_mask | (flux < 0.8 * np.nanmedian(flux))
+    unusable = base_flux_mask | get_unusable_pixel_mask(flux, saturation_level)
+    usable_flux = flux[~unusable]
+    if usable_flux.size == 0:
+        return unusable
+    return unusable | (flux < 0.8 * np.median(usable_flux))
 
 
 def fit_epsf(
@@ -264,6 +275,7 @@ def fit_epsf(
     regularization_dimensions: int,
     *,
     flux_mask: np.ndarray | None = None,
+    saturation_level: float | None = None,
 ):
     """
     Find the best-fit ePSF parameters given a design matrix and observed flux values.
@@ -280,7 +292,7 @@ def fit_epsf(
     flux : array
         2D array of observed flux values with shape `(a, b)` where `a * b == m`.
     base_flux_mask : array[bool]
-        2D mask array indicating bad (e.g., saturated) pixels.
+        2D mask array indicating pixels that are bad in every cadence.
     flux_uncertainty_power : float
         Power of pixel value used as observational uncertainty in fit. <1 emphasizes contributions
         from dimmer stars, 1 means all contributions are equal.
@@ -288,18 +300,21 @@ def fit_epsf(
         Number of extra dimensions used for regularization. Must be added to observed vector.
     flux_mask : array[bool], optional
         Complete pixel mask to use for the fit. If `None` (the default), it is computed by
-        :func:`get_default_epsf_flux_mask`, which adds pixels dimmer than 0.8 times the median
-        flux to `base_flux_mask`. If provided, `base_flux_mask` is ignored; the mask must match
-        `flux`'s shape and should live on the same array module (numpy/cupy) as
+        :func:`get_default_epsf_flux_mask`, which adds this cadence's unusable and dim pixels to
+        `base_flux_mask`. If provided, `base_flux_mask` and `saturation_level` are ignored; the
+        mask must match `flux`'s shape and should live on the same array module (numpy/cupy) as
         `flux`/`design_matrix`.
+    saturation_level : float | None
+        Level in the units of `flux` at or above which the default mask counts a pixel as
+        saturated; see :func:`get_default_epsf_flux_mask`.
 
     Returns
     -------
     epsf_parameters : array
-        Array of best-fit ePSF parameters.
+        Array of best-fit ePSF parameters. All NaN if the mask leaves no pixel to fit.
     """
     if flux_mask is None:
-        flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask)
+        flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask, saturation_level)
 
     # Apply the mask before computing uncertainty weights, so that masked zero-flux pixels (which
     # would have infinite weight) never enter the arithmetic.
@@ -318,6 +333,10 @@ def fit_epsf(
         xp = cp.get_array_module(design_matrix, flux)
     else:
         xp = np
+
+    if unmasked_flux.size == 0:
+        # Only the regularization rows are left: they would return a PSF of zeros.
+        return xp.full(design_matrix.shape[1], np.nan)
 
     A = design_matrix[unmasked] * uncertainty_scale[:, np.newaxis]
     b = observed_vector * uncertainty_scale
@@ -375,8 +394,12 @@ def fit_epsf_for_source(
     -----
     Cadences whose median flux is not strictly positive (negative, zero, or NaN) are not fit. These
     are frames dominated by scattered light, where the calibrated flux swings through zero: the
-    default mask in :func:`get_default_epsf_flux_mask` then keeps zero-flux pixels, whose infinite
-    weights make the fit NaN, or keeps mostly negative pixels and returns a meaningless ePSF.
+    default mask in :func:`get_default_epsf_flux_mask` then keeps mostly negative pixels and
+    returns a meaningless ePSF.
+
+    In each cadence that is fit, saturated pixels and their neighbours, and non-finite and
+    zero-valued pixels, are left out along with the cutout's bad pixels, as in the original TGLC
+    package; see :func:`get_default_epsf_flux_mask`.
     """
     logger.debug(
         f"Fitting ePSF for source in {source.camera}-{source.ccd} at {source.ccd_x}, {source.ccd_y}"
@@ -392,8 +415,9 @@ def fit_epsf_for_source(
         edge_compression_factor,
     )
     flux = source.flux
-    # Mask out saturated pixels as a base
+    # Pixels that are bad in every cadence; each cadence adds its own unusable pixels
     base_flux_mask = source.mask.mask
+    saturation_level = get_fit_saturation_level(source.exposure)
 
     if use_gpu and HAS_CUPY:
         import cupy as cp
@@ -422,6 +446,7 @@ def fit_epsf_for_source(
                 base_flux_mask,
                 flux_uncertainty_power,
                 regularization_extension_size,
+                saturation_level=saturation_level,
             )
         except np.linalg.LinAlgError as e:
             logger.warning(f"Error while fitting ePSF: {e}")
