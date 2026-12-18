@@ -38,6 +38,7 @@ import astropy.units as u
 import numpy as np
 
 from tglc.epsf import EPSF, fit_epsf, get_default_epsf_flux_mask, make_tglc_design_matrix
+from tglc.pixel_quality import get_fit_saturation_level
 from tglc.ffi import FFICutout
 from tglc.io import read_cutout_fits
 from tglc.light_curve import (
@@ -293,8 +294,9 @@ def process_cutout(source_path: Path, epsf_path: Path, out_csv: Path, args) -> l
     # Per-cadence pixel sets. The fit mask matches the pipeline (get_default_epsf_flux_mask) plus
     # the holdout pixels; the metric sets additionally exclude non-finite pixels.
     fit_masks, in_sample_sets, holdout_sets, allpix_sets = [], [], [], []
+    saturation_level = get_fit_saturation_level(sliced.exposure)
     for t in range(n_cadences):
-        default_mask = get_default_epsf_flux_mask(flux_cube[t], badpix)
+        default_mask = get_default_epsf_flux_mask(flux_cube[t], badpix, saturation_level)
         finite = np.isfinite(flux_cube[t])
         fittable = ~default_mask & finite
         fit_masks.append(default_mask | holdout_map)

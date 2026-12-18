@@ -4,7 +4,6 @@ import astropy.units as u
 from hypothesis import given, settings, strategies as st
 import numpy as np
 import pytest
-from scipy.ndimage import binary_dilation
 
 from tglc.photometry.aperture import get_expected_total_flux
 from tglc.photometry.psf import (
@@ -13,7 +12,6 @@ from tglc.photometry.psf import (
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
     get_template_total,
-    get_unusable_pixel_mask,
 )
 from tglc.utils.constants import convert_tess_flux_to_tess_magnitude
 
@@ -367,73 +365,6 @@ def test_get_template_total_is_median_of_finite_sums():
     assert get_template_total(np.array([3.0, np.nan, 1.0, 2.0])) == 2.0
     assert np.isnan(get_template_total(np.array([np.nan, np.nan])))
     assert np.isnan(get_template_total(np.array([])))
-
-
-def _upstream_pixel_mask(flux, saturation_limit, saturation_dilation=1):
-    """`build_pixel_mask` of the original TGLC package, for one image and no base mask."""
-    mask = ~np.isfinite(flux) | (flux == 0)
-    saturated = np.isfinite(flux) & (flux >= saturation_limit)
-    if saturation_dilation:
-        saturated = binary_dilation(saturated, iterations=int(saturation_dilation))
-    return mask | saturated
-
-
-def test_get_unusable_pixel_mask_flags_saturated_pixels_and_their_neighbours():
-    raw_images = np.full((3, 5, 5), 100.0)
-    raw_images[1, 2, 2] = 150.0  # a pixel at the level is saturated
-    raw_images[2, 0, 4] = 500.0
-    nothing = np.zeros((5, 5), dtype=bool)
-    cross = nothing.copy()
-    cross[2, 1:4] = cross[1:4, 2] = True
-    corner = nothing.copy()
-    corner[0, 3:] = corner[1, 4] = True
-
-    unusable = get_unusable_pixel_mask(raw_images, 150.0)
-
-    # Each cadence has its own mask: saturation doesn't spread to the cadences around it
-    np.testing.assert_array_equal(unusable, np.stack([nothing, cross, corner]))
-    np.testing.assert_array_equal(
-        get_unusable_pixel_mask(raw_images, 150.1), np.stack([nothing, nothing, corner])
-    )
-
-
-def test_get_unusable_pixel_mask_flags_non_finite_and_zero_pixels_without_spreading():
-    raw_images = np.full((1, 5, 5), 100.0)
-    raw_images[0, 0, 0] = np.nan
-    raw_images[0, 2, 2] = np.inf
-    raw_images[0, 4, 4] = 0.0
-    raw_images[0, 3, 0] = -10.0  # negative flux is usable
-    expected = np.zeros((1, 5, 5), dtype=bool)
-    expected[0, 0, 0] = expected[0, 2, 2] = expected[0, 4, 4] = True
-
-    np.testing.assert_array_equal(get_unusable_pixel_mask(raw_images, 1e9), expected)
-    np.testing.assert_array_equal(get_unusable_pixel_mask(raw_images, None), expected)
-
-
-def test_get_unusable_pixel_mask_dilation_steps():
-    raw_images = np.full((1, 7, 7), 1.0)
-    raw_images[0, 3, 3] = 9.0
-
-    assert get_unusable_pixel_mask(raw_images, 5.0, saturation_dilation=0).sum() == 1
-    assert get_unusable_pixel_mask(raw_images, 5.0).sum() == 5
-    assert get_unusable_pixel_mask(raw_images, 5.0, saturation_dilation=2).sum() == 13
-    assert get_unusable_pixel_mask(raw_images, None).sum() == 0
-
-
-@settings(deadline=None)
-@given(st.integers(0, 2**32 - 1), st.integers(0, 2), st.floats(0.0, 0.3))
-def test_get_unusable_pixel_mask_matches_upstream_rule_cadence_by_cadence(
-    seed, dilation, bad_share
-):
-    rng = np.random.default_rng(seed)
-    raw_images = rng.uniform(1.0, 100.0, size=(4, 9, 8))
-    raw_images[rng.random(raw_images.shape) < bad_share] = rng.choice([np.nan, 0.0, 150.0])
-    raw_images[rng.random(raw_images.shape) < 0.05] = 150.0
-
-    unusable = get_unusable_pixel_mask(raw_images, 120.0, dilation)
-
-    for cadence_mask, image in zip(unusable, raw_images, strict=True):
-        np.testing.assert_array_equal(cadence_mask, _upstream_pixel_mask(image, 120.0, dilation))
 
 
 #######################################################################

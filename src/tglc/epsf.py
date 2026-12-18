@@ -9,6 +9,7 @@ import astropy.units as u
 from numba import jit
 import numpy as np
 
+from tglc.pixel_quality import get_fit_saturation_level, get_unusable_pixel_mask
 from tglc.utils._optional_deps import HAS_CUPY
 from tglc.utils.constants import convert_tess_magnitude_to_tess_flux
 
@@ -224,36 +225,102 @@ def make_tglc_design_matrix(
     return design_matrix, regularization_extension_size
 
 
-def get_default_epsf_flux_mask(flux: np.ndarray, base_flux_mask: np.ndarray) -> np.ndarray:
+def get_default_epsf_flux_mask(
+    flux: np.ndarray, base_flux_mask: np.ndarray, saturation_level: float | None = None
+) -> np.ndarray:
     """
-    Default pixel mask used by :func:`fit_epsf`: the base mask plus dim pixels.
+    Default pixel mask used by :func:`fit_epsf`: unusable pixels plus dim pixels.
 
-    Pixels dimmer than 0.8 times the (NaN-ignoring) median flux are masked in addition to the
-    pixels flagged in `base_flux_mask`, discarding roughly the sky-dominated portion of the image
-    from the fit.
+    As in `fit_psf` of the original TGLC package, a pixel is left out of the fit if it is
+
+    - flagged in `base_flux_mask`,
+    - unusable in this cadence: not finite, exactly zero, or saturated or next to a saturated
+      pixel (`tglc.pixel_quality.get_unusable_pixel_mask`), or
+    - dimmer than 0.8 times the median of the pixels the first two rules leave, which discards
+      roughly the sky-dominated portion of the image.
 
     Parameters
     ----------
     flux : array
         2D array of observed flux values for one cadence.
     base_flux_mask : array[bool]
-        2D mask array indicating bad (e.g., saturated) pixels.
+        2D mask array indicating pixels that are bad in every cadence.
+    saturation_level : float | None
+        Level in the units of `flux` at or above which a pixel is saturated; see
+        `tglc.pixel_quality.get_fit_saturation_level`. By default no pixel counts as saturated.
 
     Returns
     -------
     flux_mask : array[bool]
-        2D boolean mask of pixels to exclude from the fit.
+        2D boolean mask of pixels to exclude from the fit. Every pixel is masked if none is
+        usable.
 
     Notes
     -----
-    NaN flux pixels are *not* masked by the brightness cut (``NaN < x`` is False); they are
-    excluded from the median by ``nanmedian`` but remain unmasked, so a NaN pixel propagates
-    into the fit's normal equations (historical behavior).
-
-    Works on numpy or cupy inputs: ``np.nanmedian`` dispatches to cupy via the array-function
+    Works on numpy or cupy inputs: ``np.median`` dispatches to cupy via the array-function
     protocol, and the element-wise operators are array-module-agnostic.
     """
-    return base_flux_mask | (flux < 0.8 * np.nanmedian(flux))
+    unusable = base_flux_mask | get_unusable_pixel_mask(flux, saturation_level)
+    usable_flux = flux[~unusable]
+    if usable_flux.size == 0:
+        return unusable
+    return unusable | (flux < 0.8 * np.median(usable_flux))
+
+
+EPSF_FIT_RANK_TOLERANCE = float(np.finfo(np.float64).eps)
+"""
+Smallest ratio of the fit matrix's smallest to largest singular value for an ePSF fit to count as
+full rank: machine precision, the default of the rank-revealing solver in the original TGLC package.
+"""
+
+
+def solve_least_squares(augmented_matrix):
+    """
+    Solve a least-squares problem `min |A x - b|`, or report that `A` is rank deficient.
+
+    The matrix is reduced by an unpivoted QR factorization to its small triangular factor, whose
+    singular value decomposition then gives both the solution and the singular values of `A`.
+    Unlike solving the normal equations `A.T A x = A.T b`, this does not square the condition
+    number of `A`, and it finds a rank-deficient `A` rather than returning whatever the
+    factorization of a singular matrix produced.
+
+    Works on numpy or cupy arrays; the result is on the same device as the input.
+
+    Parameters
+    ----------
+    augmented_matrix : array
+        `(m, n + 1)` array holding `A` in its first `n` columns and `b` in its last.
+
+    Returns
+    -------
+    solution : array
+        `(n,)` least-squares solution. All NaN if `A` has fewer rows than columns, has a non-finite
+        entry, or is rank deficient: its smallest singular value is at most
+        `EPSF_FIT_RANK_TOLERANCE` times its largest.
+    """
+    if HAS_CUPY:
+        import cupy as cp
+
+        xp = cp.get_array_module(augmented_matrix)
+    else:
+        xp = np
+    n_rows, n_parameters = augmented_matrix.shape[0], augmented_matrix.shape[1] - 1
+    failed = xp.full(n_parameters, np.nan)
+    if n_rows < n_parameters:
+        return failed
+
+    # The triangular factor of [A | b] holds A's factor R in its leading block and Q.T @ b in its
+    # last column, so Q itself is never formed.
+    triangular = xp.linalg.qr(augmented_matrix, mode="r")
+    if not xp.isfinite(triangular).all():
+        return failed
+    try:
+        u, singular_values, vh = xp.linalg.svd(triangular[:n_parameters, :n_parameters])
+    except np.linalg.LinAlgError:
+        return failed
+    if not singular_values[-1] > EPSF_FIT_RANK_TOLERANCE * singular_values[0]:
+        return failed
+    return vh.T @ ((u.T @ triangular[:n_parameters, n_parameters]) / singular_values)
 
 
 def fit_epsf(
@@ -264,12 +331,13 @@ def fit_epsf(
     regularization_dimensions: int,
     *,
     flux_mask: np.ndarray | None = None,
+    saturation_level: float | None = None,
 ):
     """
     Find the best-fit ePSF parameters given a design matrix and observed flux values.
 
-    Uses `xp.linalg.lstsq` where `xp` is numpy or cupy depending on the whether `design_matrix` is
-    on the CPU or GPU.
+    The weighted least-squares problem is solved by :func:`solve_least_squares`, on the CPU or the
+    GPU depending on whether `design_matrix` is a numpy or a cupy array.
 
     Parameters
     ----------
@@ -280,7 +348,7 @@ def fit_epsf(
     flux : array
         2D array of observed flux values with shape `(a, b)` where `a * b == m`.
     base_flux_mask : array[bool]
-        2D mask array indicating bad (e.g., saturated) pixels.
+        2D mask array indicating pixels that are bad in every cadence.
     flux_uncertainty_power : float
         Power of pixel value used as observational uncertainty in fit. <1 emphasizes contributions
         from dimmer stars, 1 means all contributions are equal.
@@ -288,18 +356,23 @@ def fit_epsf(
         Number of extra dimensions used for regularization. Must be added to observed vector.
     flux_mask : array[bool], optional
         Complete pixel mask to use for the fit. If `None` (the default), it is computed by
-        :func:`get_default_epsf_flux_mask`, which adds pixels dimmer than 0.8 times the median
-        flux to `base_flux_mask`. If provided, `base_flux_mask` is ignored; the mask must match
-        `flux`'s shape and should live on the same array module (numpy/cupy) as
+        :func:`get_default_epsf_flux_mask`, which adds this cadence's unusable and dim pixels to
+        `base_flux_mask`. If provided, `base_flux_mask` and `saturation_level` are ignored; the
+        mask must match `flux`'s shape and should live on the same array module (numpy/cupy) as
         `flux`/`design_matrix`.
+    saturation_level : float | None
+        Level in the units of `flux` at or above which the default mask counts a pixel as
+        saturated; see :func:`get_default_epsf_flux_mask`.
 
     Returns
     -------
     epsf_parameters : array
-        Array of best-fit ePSF parameters.
+        Array of best-fit ePSF parameters. All NaN if the mask leaves no pixel to fit, or if the
+        pixels and regularization left can't determine every parameter (a rank-deficient fit), as
+        in the original TGLC package.
     """
     if flux_mask is None:
-        flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask)
+        flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask, saturation_level)
 
     # Apply the mask before computing uncertainty weights, so that masked zero-flux pixels (which
     # would have infinite weight) never enter the arithmetic.
@@ -319,23 +392,17 @@ def fit_epsf(
     else:
         xp = np
 
-    A = design_matrix[unmasked] * uncertainty_scale[:, np.newaxis]
-    b = observed_vector * uncertainty_scale
+    if unmasked_flux.size == 0:
+        # Only the regularization rows are left: they would return a PSF of zeros.
+        return xp.full(design_matrix.shape[1], np.nan)
 
-    try:
-        # Solve the normal equation instead of running a least squares fit directly. This is much
-        # faster because `alpha` is the size of the number of dimensions of the PSF model, which is
-        # much smaller than the number of dimensions of the observed flux. In the usual case, this
-        # amounts to solving a 535-dimesnional linear equation instead of running a least squares
-        # fit on a 23029x535 matrix.
-        # Using the normal equation is valid because A has *many* more rows than columns, so the
-        # chance that A has linearly dependent columns is negligible.
-        alpha = A.T @ A
-        beta = A.T @ b
-        return xp.linalg.solve(alpha, beta)
-    except xp.linalg.LinAlgError:
-        # Just in case - this is useful eg for testing
-        return xp.linalg.lstsq(A, b)[0]
+    # [A | b] with each row scaled by its weight, built in place to hold the tall matrix once
+    n_parameters = design_matrix.shape[1]
+    augmented_matrix = xp.empty((int(unmasked.sum()), n_parameters + 1), dtype=np.float64)
+    augmented_matrix[:, :n_parameters] = design_matrix[xp.asarray(unmasked)]
+    augmented_matrix[:, n_parameters] = xp.asarray(observed_vector)
+    augmented_matrix *= xp.asarray(uncertainty_scale)[:, np.newaxis]
+    return solve_least_squares(augmented_matrix)
 
 
 def fit_epsf_for_source(
@@ -369,14 +436,18 @@ def fit_epsf_for_source(
     epsf : array
         2D array where first dimension corresponds to cadences in `source` and second dimension
         contains the best-fit ePSF parameters per cadence. Cadences that are skipped (see Notes) or
-        whose fit raises a linear algebra error are rows of NaN.
+        whose fit is rank deficient are rows of NaN.
 
     Notes
     -----
     Cadences whose median flux is not strictly positive (negative, zero, or NaN) are not fit. These
     are frames dominated by scattered light, where the calibrated flux swings through zero: the
-    default mask in :func:`get_default_epsf_flux_mask` then keeps zero-flux pixels, whose infinite
-    weights make the fit NaN, or keeps mostly negative pixels and returns a meaningless ePSF.
+    default mask in :func:`get_default_epsf_flux_mask` then keeps mostly negative pixels and
+    returns a meaningless ePSF.
+
+    In each cadence that is fit, saturated pixels and their neighbours, and non-finite and
+    zero-valued pixels, are left out along with the cutout's bad pixels, as in the original TGLC
+    package; see :func:`get_default_epsf_flux_mask`.
     """
     logger.debug(
         f"Fitting ePSF for source in {source.camera}-{source.ccd} at {source.ccd_x}, {source.ccd_y}"
@@ -392,8 +463,9 @@ def fit_epsf_for_source(
         edge_compression_factor,
     )
     flux = source.flux
-    # Mask out saturated pixels as a base
+    # Pixels that are bad in every cadence; each cadence adds its own unusable pixels
     base_flux_mask = source.mask.mask
+    saturation_level = get_fit_saturation_level(source.exposure)
 
     if use_gpu and HAS_CUPY:
         import cupy as cp
@@ -422,6 +494,7 @@ def fit_epsf_for_source(
                 base_flux_mask,
                 flux_uncertainty_power,
                 regularization_extension_size,
+                saturation_level=saturation_level,
             )
         except np.linalg.LinAlgError as e:
             logger.warning(f"Error while fitting ePSF: {e}")

@@ -32,13 +32,12 @@ from tglc.light_curve import (
     make_target_design_matrix,
 )
 from tglc.photometry.psf import (
-    PSF_FIT_SATURATION_RATE,
     fit_psf_flux,
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
     get_template_total,
-    get_unusable_pixel_mask,
 )
+from tglc.pixel_quality import get_fit_saturation_level, get_unusable_pixel_mask
 
 from .synthetic_data import (
     make_synthetic_cutout_and_epsf,
@@ -198,9 +197,7 @@ def test_generate_light_curves_psf_photometry_fits_around_saturated_pixels(
     """A saturated pixel and its neighbours are left out of the fit in that cadence only."""
     cutout, epsf = make_synthetic_cutout_and_peaked_epsf()
     reference, *_ = generate_light_curves(cutout, epsf, Path("/nonexistent"))
-    assert (PSF_FIT_SATURATION_RATE * cutout.exposure * u.second).to_value(u.electron) == (
-        SATURATION_LEVEL
-    )
+    assert get_fit_saturation_level(cutout.exposure) == SATURATION_LEVEL
     # In cadence 2, the pixel at the first star's position (2.5, 3.5) and the one just outside
     # the right edge of its window (columns 0-4, rows 2-6)
     cutout.flux[2, 4, 2] = SATURATION_LEVEL

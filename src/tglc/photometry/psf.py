@@ -24,7 +24,7 @@ The result is the ordinary least-squares solution of the four-parameter fit.
 
 Pixels can be left out of the fit, in every cadence or cadence by cadence. As in the original
 package, saturated pixels and their neighbours are left out of the cadences they are saturated in
-(:func:`get_unusable_pixel_mask`) and the flux is fit to the pixels that remain. Cadences that
+(`tglc.pixel_quality.get_unusable_pixel_mask`) and the flux is fit to the pixels that remain. Cadences that
 leave out the same pixels are solved together, so the fit stays a few array operations for all but
 the rare target whose mask changes from cadence to cadence in many different ways.
 
@@ -37,7 +37,6 @@ import warnings
 from astropy import units as u
 from astropy.table import QTable
 import numpy as np
-from scipy import ndimage
 
 from tglc.photometry.aperture import (
     get_expected_total_flux,
@@ -61,16 +60,6 @@ RANK_DEFICIENT_PLANE_TOLERANCE = 1e-10
 Smallest ratio of the diagonal entries of the background plane's QR factor for the plane to count
 as having three independent columns on the pixels used. Too few or collinear pixels fail this.
 """
-
-PSF_FIT_SATURATION_RATE = 80_000 * u.electron / u.second
-"""
-Rate at or above which a pixel is left out of the PSF fit as saturated: the default of the original
-TGLC package, 80% of the saturation level of 200,000 e- per 2 second integration given in the TESS
-Instrument Handbook, p. 37. Multiply by the cutout's exposure time for the level in an image.
-"""
-
-PSF_FIT_SATURATION_DILATION = 1
-"""Pixels around a saturated pixel that are left out of the PSF fit with it."""
 
 MAGNITUDE_PER_RELATIVE_FLUX = 2.5 / np.log(10)
 """Magnitude error per unit of relative flux error."""
@@ -272,55 +261,6 @@ def fit_psf_flux(
     for cadences in np.split(cadences_by_mask, group_starts):
         flux[cadences], flux_error[cadences] = fit(cadences, ~flat_mask[cadences[0]])
     return flux, flux_error
-
-
-def get_unusable_pixel_mask(
-    raw_images: np.ndarray,
-    saturation_level: float | None,
-    saturation_dilation: int = PSF_FIT_SATURATION_DILATION,
-) -> np.ndarray:
-    """
-    Flag, cadence by cadence, the pixels of observed images that a PSF fit should leave out.
-
-    Follows `build_pixel_mask` of the original TGLC package. A pixel is unusable in a cadence if
-    it is not finite, exactly zero, or saturated (at or above `saturation_level`), or if it is
-    within `saturation_dilation` steps of a saturated pixel, counting steps between pixels that
-    share an edge. Saturation never spreads from one cadence to another.
-
-    Only the immediate neighbours of saturated pixels are dropped by default. Longer bleed trails
-    are not: this keeps a saturated star's fit away from its worst pixels, and is not a claim that
-    its photometry is recovered.
-
-    Parameters
-    ----------
-    raw_images : array
-        3D `(t, height, width)` time series of images as observed (not decontaminated). To get the
-        mask of a window of a larger image, include `saturation_dilation` more pixels on each side
-        where the image has them and crop the result: saturated pixels just outside the window
-        then count.
-    saturation_level : float | None
-        Saturation level in the units of the images; `PSF_FIT_SATURATION_RATE` times the exposure
-        time for images in electrons. `None` turns the saturation check off.
-    saturation_dilation : int
-        Steps around a saturated pixel to flag with it.
-
-    Returns
-    -------
-    unusable : array
-        3D `(t, height, width)` boolean mask.
-    """
-    unusable = ~np.isfinite(raw_images) | (raw_images == 0)
-    if saturation_level is None:
-        return unusable
-    # Infinite pixels are unusable but, as in the original package, don't count as saturated.
-    saturated = np.isfinite(raw_images) & (raw_images >= saturation_level)
-    if saturation_dilation and saturated.any():
-        # A structure one cadence deep keeps the dilation inside each image.
-        structure = ndimage.generate_binary_structure(2, 1)[np.newaxis]
-        saturated = ndimage.binary_dilation(
-            saturated, structure=structure, iterations=saturation_dilation
-        )
-    return unusable | saturated
 
 
 def get_normalized_psf_photometry(
