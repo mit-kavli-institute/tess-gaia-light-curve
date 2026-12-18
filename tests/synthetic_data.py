@@ -265,3 +265,23 @@ def make_synthetic_cutout_and_epsf(**cutout_kwargs) -> tuple[FFICutout, EPSF]:
         cutout_y=cutout.cutout_y,
     )
     return cutout, epsf
+
+
+def make_synthetic_cutout_and_peaked_epsf(**cutout_kwargs) -> tuple[FFICutout, EPSF]:
+    """Like ``make_synthetic_cutout_and_epsf``, with a star-shaped PSF that changes over time.
+
+    The PSF of ``make_synthetic_epsf`` is a linear ramp, which is a plane in every cutout: PSF
+    photometry can't tell it from its background plane and fits no flux. This one adds a Gaussian
+    whose height and width differ from cadence to cadence.
+    """
+    cutout, epsf = make_synthetic_cutout_and_epsf(**cutout_kwargs)
+    side = epsf.psf_size * epsf.oversample + 1
+    grid = (np.arange(side) - side // 2) / epsf.oversample
+    radius_squared = grid[:, np.newaxis] ** 2 + grid[np.newaxis, :] ** 2
+    for cadence in range(epsf.n_cadences):
+        width = 1.0 + 0.05 * cadence
+        height = 3.0 + 0.2 * np.sin(cadence)
+        epsf.array[cadence, : side**2] += (
+            height * np.exp(-0.5 * radius_squared / width**2)
+        ).ravel()
+    return cutout, epsf

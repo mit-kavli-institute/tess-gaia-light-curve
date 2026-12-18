@@ -17,6 +17,7 @@ import pytest
 from tglc.epsf import EPSF
 from tglc.light_curve import (
     CutoutWindow,
+    decontaminate_cutout,
     evaluate_epsf_model,
     generate_light_curves,
     get_background_model,
@@ -29,8 +30,17 @@ from tglc.light_curve import (
     make_field_design_matrix,
     make_target_design_matrix,
 )
+from tglc.photometry.psf import (
+    get_normalized_psf_photometry,
+    get_ring_outlier_mask,
+    get_template_total,
+)
 
-from .synthetic_data import make_synthetic_cutout_and_epsf, make_synthetic_epsf
+from .synthetic_data import (
+    make_synthetic_cutout_and_epsf,
+    make_synthetic_cutout_and_peaked_epsf,
+    make_synthetic_epsf,
+)
 
 
 def _make_full_design_matrix(cutout, epsf):
@@ -111,6 +121,104 @@ def test_get_cutout_for_light_curve_characterization(star_index):
     psf_portion = result[3]
     assert psf_portion.shape == result[0].shape[1:]
     np.testing.assert_allclose(np.nansum(psf_portion), 1.0)
+
+
+@pytest.mark.parametrize("star_index", [0, 3], ids=["interior_star", "edge_clamped_star"])
+def test_decontaminate_cutout_adds_target_model_and_window(star_index):
+    cutout, epsf = make_synthetic_cutout_and_epsf()
+    design_matrix, star_positions = _make_full_design_matrix(cutout, epsf)
+    x, y = star_positions[star_index]
+    flux_ratio = cutout.gaia["tess_flux_ratio"].data[star_index]
+    args = (cutout.flux, epsf, design_matrix, x, y, flux_ratio)
+
+    result = decontaminate_cutout(*args)
+
+    for value, legacy_value in zip(result[:4], get_cutout_for_light_curve(*args), strict=True):
+        np.testing.assert_array_equal(value, legacy_value)
+    assert result.window == get_cutout_window(x, y, cutout.flux.shape[1:])
+    assert result.flux.shape[1:] == result.window.shape
+    np.testing.assert_array_equal(
+        result.target_model,
+        evaluate_epsf_model(
+            make_target_design_matrix(
+                epsf, result.window.shape, result.target_x, result.target_y, flux_ratio
+            ),
+            epsf.psf_parameters,
+            result.window.shape,
+        ),
+    )
+    np.testing.assert_array_equal(result.psf_portion, get_psf_portion(result.target_model))
+
+
+def test_generate_light_curves_psf_photometry(fake_spacecraft_position):
+    """The PSF columns are the documented composition of the `tglc.photometry.psf` steps."""
+    cutout, epsf = make_synthetic_cutout_and_peaked_epsf()
+    design_matrix, star_positions = _make_full_design_matrix(cutout, epsf)
+
+    light_curves = list(generate_light_curves(cutout, epsf, Path("/nonexistent")))
+
+    assert len(light_curves) == 3
+    for star_index, light_curve in enumerate(light_curves):
+        x, y = star_positions[star_index]
+        flux_ratio = cutout.gaia["tess_flux_ratio"].data[star_index]
+        decontaminated = decontaminate_cutout(cutout.flux, epsf, design_matrix, x, y, flux_ratio)
+        window = decontaminated.window
+        assert window.shape == (5, 5)
+        bad_pixels = cutout.mask.mask[window.bottom : window.top, window.left : window.right]
+        expected = get_normalized_psf_photometry(
+            decontaminated.flux,
+            decontaminated.target_model,
+            get_template_total(flux_ratio * epsf.footprint_flux(x, y)),
+            cutout.quality | get_high_background_cadence_mask(epsf),
+            cutout.gaia["tess_mag"][star_index],
+            cutout.exposure * u.second,
+            pixel_mask=get_ring_outlier_mask(decontaminated.flux) | bad_pixels,
+        )
+        for column in expected.colnames:
+            np.testing.assert_array_equal(light_curve[column], expected[column])
+            assert np.isfinite(light_curve[column]).all()
+        assert light_curve.meta["psf_local_background"] == expected.meta["psf_local_background"]
+    # The first star's window holds one of the cutout's bad pixels
+    assert cutout.mask.mask[1:6, 0:5].any()
+
+
+def test_generate_light_curves_psf_photometry_is_nan_when_saturated(fake_spacecraft_position):
+    cutout, epsf = make_synthetic_cutout_and_peaked_epsf()
+    # 200,000 e- per 2 s integration over the 200 s exposure, in one pixel of the first star's
+    # window in one cadence
+    cutout.flux[2, 3, 2] = 2.5e7
+
+    first, second, _ = generate_light_curves(cutout, epsf, Path("/nonexistent"))
+
+    for column in ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]:
+        np.testing.assert_array_equal(np.isnan(first[column]), [False, False, True, False, False])
+        assert np.isfinite(second[column]).all()
+
+
+def test_generate_light_curves_psf_photometry_is_nan_for_failed_epsf_cadences(
+    fake_spacecraft_position,
+):
+    cutout, epsf = make_synthetic_cutout_and_peaked_epsf()
+    epsf.array[1] = np.nan
+
+    light_curve = next(generate_light_curves(cutout, epsf, Path("/nonexistent")))
+
+    for column in ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]:
+        np.testing.assert_array_equal(
+            np.isnan(light_curve[column]), [False, True, False, False, False]
+        )
+
+
+def test_generate_light_curves_psf_photometry_is_nan_for_planar_psf(fake_spacecraft_position):
+    """A PSF that is a plane in the cutout can't be told from the fit's background plane."""
+    cutout, epsf = make_synthetic_cutout_and_epsf()  # the PSF is a linear ramp
+
+    light_curve = next(generate_light_curves(cutout, epsf, Path("/nonexistent")))
+
+    for column in ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]:
+        assert np.isnan(light_curve[column]).all()
+    assert np.isnan(light_curve.meta["psf_local_background"])
+    assert np.isfinite(light_curve["primary_aperture_magnitude"]).all()
 
 
 def test_generate_light_curves_characterization(fake_spacecraft_position):

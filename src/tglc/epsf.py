@@ -459,6 +459,19 @@ def get_reference_flux(gaia_catalog) -> float:
     )
 
 
+def _footprint_frame_shift(coordinate: float, half_size: int) -> int:
+    """
+    Even integer to subtract from a coordinate so its nearest pixel is `half_size + 1` or `+ 2`.
+
+    The shifted star's full PSF footprint then fits in an image of side `2 * half_size + 4`. The
+    shift is even so that the rounding of exact half-pixel positions (banker's rounding in
+    :func:`make_tglc_design_matrix` and `tglc.light_curve.get_cutout_window`) picks the same
+    pixels as at the original position.
+    """
+    shift = round(coordinate) - (half_size + 1)
+    return shift - shift % 2
+
+
 class EPSF:
     """
     Fitted-ePSF data product: per-cadence best-fit ePSF and background parameters for one FFI
@@ -640,6 +653,57 @@ class EPSF:
             background_strap_mask,
             edge_compression_scale_factor,
         )
+
+    def footprint_pixel_weights(self, x: float, y: float) -> tuple[np.ndarray, int, int]:
+        """
+        Weight of each PSF node in each pixel of a unit-flux-ratio star's full PSF footprint.
+
+        The footprint is the full ``psf_size`` square around the star's nearest pixel, never
+        clamped by an image edge: the star is placed in an image of its own, moved by an even
+        number of pixels so the footprint fits.
+
+        Parameters
+        ----------
+        x, y : float
+            Position of the star in any pixel frame.
+
+        Returns
+        -------
+        pixel_weights, shift_x, shift_y : tuple[array, int, int]
+            ``(side, side, n_psf_parameters)`` array with ``side = psf_size + 3`` for odd
+            ``psf_size``, and the integers subtracted from `x` and `y` to place the star in it:
+            the image's pixel ``[row, column]`` is pixel ``(column + shift_x, row + shift_y)`` of
+            the frame `x` and `y` are in. Pixels outside the footprint have zero weight, so
+            ``pixel_weights.sum(axis=(0, 1)) @ psf_parameters[t]`` is the star's modeled flux
+            over its whole footprint per unit flux ratio.
+        """
+        half_size = (self.psf_size - 1) // 2
+        footprint_side = 2 * half_size + 4
+        shift_x = _footprint_frame_shift(x, half_size)
+        shift_y = _footprint_frame_shift(y, half_size)
+        design_matrix, _ = self.make_design_matrix(
+            (footprint_side, footprint_side),
+            np.array([[x - shift_x, y - shift_y]]),
+            np.array([1.0]),
+        )
+        return design_matrix.reshape(footprint_side, footprint_side, -1), shift_x, shift_y
+
+    def footprint_flux(self, x: float, y: float) -> np.ndarray:
+        """
+        Modeled flux over the full PSF footprint of a unit-flux-ratio star, for every cadence.
+
+        Parameters
+        ----------
+        x, y : float
+            Position of the star in any pixel frame (only its sub-pixel phase matters).
+
+        Returns
+        -------
+        footprint_flux : array
+            1D ``(t,)`` array in the units of the fitted flux. NaN for cadences whose fit failed.
+        """
+        pixel_weights, _, _ = self.footprint_pixel_weights(x, y)
+        return self.psf_parameters @ pixel_weights.sum(axis=(0, 1))
 
     def matches_cutout(self, cutout: "FFICutout") -> bool:
         """
