@@ -4,7 +4,7 @@
 
 ## Introduction
 
-This is the version of TESS-Gaia Light Curve adapted for the TESS Quick-Look Pipeline at MIT. It uses TGLC's methods for ePSF fitting and aperture photometry with two additional apertures (small 1x1 and large 5x5) to produce light curves suitable for QLP's systematics correction, detrending, and planet search process.
+This is the version of TESS-Gaia Light Curve adapted for the TESS Quick-Look Pipeline at MIT. It uses TGLC's methods for ePSF fitting, aperture photometry with two additional apertures (small 1x1 and large 5x5), and PSF photometry to produce light curves suitable for QLP's systematics correction, detrending, and planet search process.
 
 Refer to [Han & Brandt (2023)](https://iopscience.iop.org/article/10.3847/1538-3881/acaaa7) and the [original TGLC repository](https://github.com/TeHanHunter/TESS_Gaia_Light_Curve) for more information on TGLC's methods.
 
@@ -62,12 +62,35 @@ tglc lightcurves -o 223 --max-magnitude 10 --tic-file targets.txt
 
 Note that the `all` command's `--max-magnitude` applies to the TIC query only. It is deliberately not reapplied to the light curve step, which would otherwise drop the M dwarfs admitted by `--mdwarf-magnitude`.
 
+### PSF photometry
+
+Each light curve file also holds a PSF-fit light curve, in a `LightCurve/PSFPhotometry` group next to `AperturePhotometry`:
+
+- `RawMagnitude`: the normalized PSF magnitude per cadence.
+- `RawMagnitudeError`: its formal error per cadence. This differs from the apertures' `RawMagnitudeError`, which is one number (the scatter of the light curve) repeated for every cadence.
+- `localbackground` and `fluxportion` (group attributes): as for an aperture, with `fluxportion` equal to 1 because the fit counts the whole star.
+
+There are no centroids, because the fit holds the target at its catalog position.
+
+The flux comes from a least-squares fit, for each cadence, of the 5×5 decontaminated cutout around the target with four parameters: the flux multiplying the target's ePSF model for that cadence, and a background plane (x slope, y slope, constant). This is the fit of `fit_lc` in the original TGLC package. The flux is then normalized like the aperture fluxes, by an additive shift that puts its good-cadence median on the catalog flux.
+
+Things to know when using it:
+
+- **The ePSF throughput is already divided out.** The ePSF model is not renormalized per cadence, so it carries the fitted PSF's time-varying integrated response. A star whose image brightens and dims with that response is fit with a constant flux. The aperture fluxes keep the response in them, so the PSF and aperture light curves are in different frames. `EPSFThroughput` (next section) brings aperture flux into the frame the PSF flux is already in; it leaves PSF photometry alone.
+- The error is estimated from each cadence's own fit residuals. It includes model misfit as well as noise, and with at most 21 degrees of freedom it scatters by 15–20% from cadence to cadence.
+- Pixels on the cutout's outer ring that deviate from the ring's median by more than its standard deviation (in the time-median image) are left out of the fit in every cadence, as are the cutout's bad pixels.
+- Saturated pixels and the four pixels next to each are left out of the fit in the cadences they are saturated in, as in the original package, and the flux is fit to the rest. A pixel counts as saturated at 80,000 e⁻/s (80% of the full well). Longer bleed trails are not masked, so treat the PSF light curve of a saturated star with care. Non-finite and zero-valued pixels are left out the same way.
+- A cadence is NaN if the ePSF fit failed for it, or if fewer than four usable pixels remain.
+- The ePSF model is divided by one number per target, the median over cadences of its sum over the full PSF footprint. The original package uses the sum of the per-pixel medians, which differs at second order in the PSF's shape changes.
+
+The steps are in `tglc.photometry.psf`.
+
 ### Absolute photometry and the ePSF throughput
 
 Light curves are normalized additively: each aperture's flux is shifted so its good-cadence median lands on the flux expected from the target's catalog TESS magnitude. The HDF5 files record only the timeless scalars needed to undo that shift:
 
 - `ExposureTime` and `ZeroPointFlux` (file attributes): seconds per cadence, and the e⁻/s of a Tmag 10 star used for the magnitude conversion.
-- `localbackground` and `fluxportion` (attributes of each `AperturePhotometry/*Aperture` group): the subtracted offset in electrons, and the portion of the target's flux in the aperture.
+- `localbackground` and `fluxportion` (attributes of each `AperturePhotometry/*Aperture` group and of `PSFPhotometry`): the subtracted offset in electrons, and the portion of the target's flux in the aperture.
 - `CutoutX` and `CutoutY` (file attributes): the grid indices of the cutout the light curve came from, which identify its ePSF.
 
 The un-normalized aperture flux in electrons is `fluxportion * ExposureTime * ZeroPointFlux * 10 ** (-0.4 * (RawMagnitude - 10)) + localbackground`.
@@ -91,7 +114,7 @@ corrected = throughput.correct_hdf5("LC/123456789.h5")
 
 `fluxportion` counts only the target flux inside the 5×5 light curve window, so it treats the window as holding the whole star. To make the magnitude refer to the whole star, the correction scales `fluxportion` by the window's share of the full PSF footprint. With an 11-pixel PSF that share is typically about 0.92, and leaving it out would make the magnitudes about 0.09 mag too faint. The share is recorded as `corrected.meta["epsf_window_fraction"]`.
 
-Both methods refuse a light curve that wasn't extracted from the ePSF's cutout. `EPSFThroughput.correct_light_curve` does the same for an in-memory `ApertureLightCurve`.
+Both methods refuse a light curve that wasn't extracted from the ePSF's cutout. `EPSFThroughput.correct_light_curve` does the same for an in-memory `LightCurve`.
 
 ePSF files written before these keywords existed also need their cutout: `EPSFThroughput.from_fits(epsf_path, cutout_path)`.
 

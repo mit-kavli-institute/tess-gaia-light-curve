@@ -15,12 +15,20 @@ import numpy as np
 
 from tglc.aperture_light_curve import (
     LIGHT_CURVE_APERTURES,
-    ApertureLightCurve,
-    ApertureLightCurveMetadata,
+    LightCurve,
+    LightCurveMetadata,
 )
-from tglc.aperture_photometry import get_normalized_aperture_photometry
 from tglc.epsf import EPSF
 from tglc.ffi import FFICutout
+from tglc.photometry.aperture import get_normalized_aperture_photometry
+from tglc.photometry.psf import (
+    PSF_FIT_SATURATION_DILATION,
+    PSF_FIT_SATURATION_RATE,
+    get_normalized_psf_photometry,
+    get_ring_outlier_mask,
+    get_template_total,
+    get_unusable_pixel_mask,
+)
 from tglc.utils.constants import (
     TESSJD,  # noqa: F401 imported to register the tjd time format
     apply_barycentric_correction,
@@ -33,6 +41,28 @@ logger = logging.getLogger(__name__)
 
 LIGHT_CURVE_CUTOUT_SIZE = 5
 """Side length in pixels of the decontaminated window around each target used for photometry."""
+
+
+class DecontaminatedCutout(NamedTuple):
+    """Decontaminated flux around a target and the models that go with it."""
+
+    flux: np.ndarray
+    """`(t, height, width)` observed flux minus the model of everything but the target."""
+
+    target_x: float
+    """X coordinate of the target in the cutout."""
+
+    target_y: float
+    """Y coordinate of the target in the cutout."""
+
+    psf_portion: np.ndarray
+    """`(height, width)` static portion of the target's flux in each pixel; see `get_psf_portion`."""
+
+    target_model: np.ndarray
+    """`(t, height, width)` model of the target alone in each cadence."""
+
+    window: "CutoutWindow"
+    """Pixels of the image the cutout covers."""
 
 
 class CutoutWindow(NamedTuple):
@@ -216,12 +246,12 @@ def get_psf_portion(target_psf_model: np.ndarray) -> np.ndarray:
     -------
     psf_portion : array
         2D `(height, width)` array on the cutout grid whose entries sum to 1, as required by
-        `tglc.aperture_photometry.get_normalized_aperture_photometry`.
+        `tglc.photometry.aperture.get_normalized_aperture_photometry`.
     """
     return np.nansum(target_psf_model, axis=0) / np.nansum(target_psf_model)
 
 
-def get_cutout_for_light_curve(
+def decontaminate_cutout(
     flux: np.ndarray,
     epsf: EPSF,
     full_design_matrix: np.ndarray,
@@ -229,7 +259,7 @@ def get_cutout_for_light_curve(
     target_y: float,
     target_flux_ratio: float,
     cutout_size: int = 5,
-) -> tuple[np.ndarray, float, float, np.ndarray]:
+) -> DecontaminatedCutout:
     """
     Make a decontaminated flux cutout suitable for light curve extraction.
 
@@ -259,10 +289,12 @@ def get_cutout_for_light_curve(
 
     Returns
     -------
-    cutout, target_x_cutout, target_y_cutout, psf_portions : tuple[array, float, float, array]
-        Tuple containing a time series of cutout images, with shape `(t, cutout_size, cutout_size)`
-        (last two dimensions may differ for cutouts near image edges), the coordinates of the target
-        star within the cutout, and the portion of the ePSF contained in each pixel of the cutout.
+    cutout : DecontaminatedCutout
+        The decontaminated time series of cutout images, with shape
+        `(t, cutout_size, cutout_size)` (last two dimensions may differ for cutouts near image
+        edges), the coordinates of the target star within the cutout, the portion of the ePSF
+        contained in each pixel of the cutout, the per-cadence model of the target, and the
+        cutout's window in the images.
     """
     window = get_cutout_window(target_x, target_y, flux.shape[1:], cutout_size)
     target_x_in_cutout = target_x - window.left
@@ -290,7 +322,78 @@ def get_cutout_for_light_curve(
     cutout_target_psf = evaluate_epsf_model(target_design_matrix, epsf.psf_parameters, window.shape)
     psf_portion_in_cutout = get_psf_portion(cutout_target_psf)
 
-    return decontaminated_cutout_flux, target_x_in_cutout, target_y_in_cutout, psf_portion_in_cutout
+    return DecontaminatedCutout(
+        flux=decontaminated_cutout_flux,
+        target_x=target_x_in_cutout,
+        target_y=target_y_in_cutout,
+        psf_portion=psf_portion_in_cutout,
+        target_model=cutout_target_psf,
+        window=window,
+    )
+
+
+def get_cutout_for_light_curve(
+    flux: np.ndarray,
+    epsf: EPSF,
+    full_design_matrix: np.ndarray,
+    target_x: float,
+    target_y: float,
+    target_flux_ratio: float,
+    cutout_size: int = 5,
+) -> tuple[np.ndarray, float, float, np.ndarray]:
+    """
+    Make a decontaminated flux cutout suitable for aperture photometry.
+
+    The first four fields of :func:`decontaminate_cutout`, which see.
+
+    Returns
+    -------
+    cutout, target_x_cutout, target_y_cutout, psf_portions : tuple[array, float, float, array]
+        Tuple containing a time series of cutout images, with shape `(t, cutout_size, cutout_size)`
+        (last two dimensions may differ for cutouts near image edges), the coordinates of the target
+        star within the cutout, and the portion of the ePSF contained in each pixel of the cutout.
+    """
+    cutout = decontaminate_cutout(
+        flux, epsf, full_design_matrix, target_x, target_y, target_flux_ratio, cutout_size
+    )
+    return cutout.flux, cutout.target_x, cutout.target_y, cutout.psf_portion
+
+
+def get_unusable_pixel_mask_for_window(
+    flux: np.ndarray, window: CutoutWindow, saturation_level: float | None
+) -> np.ndarray:
+    """
+    Per-cadence mask of the pixels in a window that a PSF fit should leave out.
+
+    `tglc.photometry.psf.get_unusable_pixel_mask` for a window of a larger image. Saturated pixels
+    next to the window count: the mask is the one made for the whole image, cropped to the window.
+
+    Parameters
+    ----------
+    flux : array
+        Time series of images as observed, with shape `(t, n, m)`.
+    window : CutoutWindow
+        Window within the images.
+    saturation_level : float | None
+        Saturation level in the units of `flux`; `None` turns the saturation check off.
+
+    Returns
+    -------
+    unusable : array
+        Boolean mask with shape `(t, *window.shape)`.
+    """
+    margin = PSF_FIT_SATURATION_DILATION
+    bottom, left = max(window.bottom - margin, 0), max(window.left - margin, 0)
+    top, right = window.top + margin, window.right + margin
+    # Copy the window out of the image cube first: the mask reads it several times, and each pass
+    # over a slice of the cube is slow.
+    raw_window = np.ascontiguousarray(flux[:, bottom:top, left:right])
+    unusable = get_unusable_pixel_mask(raw_window, saturation_level, margin)
+    return unusable[
+        :,
+        window.bottom - bottom : window.top - bottom,
+        window.left - left : window.right - left,
+    ]
 
 
 def get_high_background_cadence_mask(epsf: EPSF) -> np.ndarray:
@@ -300,7 +403,7 @@ def get_high_background_cadence_mask(epsf: EPSF) -> np.ndarray:
     Cadences whose flat background level deviates from the median by at least 3
     MAD-standard-deviations are flagged, matching the original TGLC filter. The flagged
     cadences are excluded from the photometric normalization in
-    `tglc.aperture_photometry.get_normalized_aperture_photometry`.
+    `tglc.photometry.aperture.get_normalized_aperture_photometry`.
 
     Parameters
     ----------
@@ -377,9 +480,14 @@ def generate_light_curves(
     ephemerides_directory: Path,
     tic_ids: list[int] | None = None,
     max_magnitude: float | None = None,
-) -> Generator[ApertureLightCurve, None, None]:
+) -> Generator[LightCurve, None, None]:
     """
-    Generator function that yields aperture light curves extracted from the source cutout.
+    Generator function that yields light curves extracted from the source cutout.
+
+    Each light curve has aperture photometry in the three apertures of `LIGHT_CURVE_APERTURES`
+    and PSF photometry (`tglc.photometry.psf`). Targets near enough to the cutout's edge for the
+    window around them to be clipped get no light curve at all, so every PSF fit has the full
+    window.
 
     Parameters
     ----------
@@ -411,8 +519,8 @@ def generate_light_curves(
 
     Yields
     ------
-    light_curve : ApertureLightCurve
-        Aperture light curves extracted from the source cutout with the ePSF parameters given.
+    light_curve : LightCurve
+        Light curves extracted from the source cutout with the ePSF parameters given.
 
     Raises
     ------
@@ -466,6 +574,10 @@ def generate_light_curves(
     )
 
     high_background_points = get_high_background_cadence_mask(epsf)
+    normalization_quality_flags = np.array(source.quality) | high_background_points
+    bad_pixels = np.ma.getmaskarray(source.mask)
+    exposure_time = source.exposure * u.second
+    psf_fit_saturation_level = (PSF_FIT_SATURATION_RATE * exposure_time).to_value(u.electron)
 
     # These are used for all light curves
     model_background = get_background_model(epsf, design_matrix, source.flux.shape[1:])
@@ -497,7 +609,7 @@ def generate_light_curves(
         ):
             continue
 
-        light_curve_cutout, star_x, star_y, psf_portions = get_cutout_for_light_curve(
+        decontaminated_cutout = decontaminate_cutout(
             source.flux,
             epsf,
             design_matrix,
@@ -506,18 +618,21 @@ def generate_light_curves(
             source.gaia["tess_flux_ratio"].data[i],
             cutout_size=LIGHT_CURVE_CUTOUT_SIZE,
         )
+        light_curve_cutout = decontaminated_cutout.flux
+        star_x, star_y = decontaminated_cutout.target_x, decontaminated_cutout.target_y
+        psf_portions = decontaminated_cutout.psf_portion
 
         sky_coord = SkyCoord(source.gaia["ra"][i], source.gaia["dec"][i], unit="deg")
         time_btjd = apply_barycentric_correction(time, sky_coord, tess_spacecraft_position)
         aperture_photometry_data = [
             get_normalized_aperture_photometry(
                 light_curve_cutout,
-                np.array(source.quality) | high_background_points,
+                normalization_quality_flags,
                 aperture_size,
                 round(star_x),
                 round(star_y),
                 source.gaia["tess_mag"][i],
-                source.exposure * u.second,
+                exposure_time,
                 psf_portions,
                 column_name_prefix=f"{aperture_name}_aperture_",
             )
@@ -535,6 +650,29 @@ def generate_light_curves(
                 source.ccd_y + nearest_pixel_y[i] - star_y
             ) * u.pixel
 
+        window = decontaminated_cutout.window
+        window_is_complete = window.shape == (LIGHT_CURVE_CUTOUT_SIZE, LIGHT_CURVE_CUTOUT_SIZE)
+        psf_photometry_data = get_normalized_psf_photometry(
+            light_curve_cutout,
+            decontaminated_cutout.target_model,
+            # The target model's sum over its whole footprint, not only the cutout around it. No
+            # fit is attempted in a clipped window (as in the original TGLC package); the bounds
+            # above already keep such targets out.
+            get_template_total(
+                source.gaia["tess_flux_ratio"].data[i] * epsf.footprint_flux(*star_positions[i])
+            )
+            if window_is_complete
+            else np.nan,
+            normalization_quality_flags,
+            source.gaia["tess_mag"][i],
+            exposure_time,
+            # Bad pixels and leftover contamination are left out of every cadence; saturated
+            # pixels and their neighbours out of the cadences they are saturated in.
+            pixel_mask=get_ring_outlier_mask(light_curve_cutout)
+            | bad_pixels[window.bottom : window.top, window.left : window.right]
+            | get_unusable_pixel_mask_for_window(source.flux, window, psf_fit_saturation_level),
+        )
+
         # Background light curve is the background level at the star's location
         background_light_curve = model_background[:, nearest_pixel_y[i], nearest_pixel_x[i]]
         background_quality_flags = get_background_outlier_mask(background_light_curve)
@@ -542,7 +680,7 @@ def generate_light_curves(
         target_ccd_x = star_positions[i][0] + source.ccd_x
         target_ccd_y = star_positions[i][1] + source.ccd_y
 
-        light_curve_meta = ApertureLightCurveMetadata(
+        light_curve_meta = LightCurveMetadata(
             tic_id=tic_id,
             orbit=source.orbit,
             sector=source.sector,
@@ -554,7 +692,7 @@ def generate_light_curves(
             ccd_y=target_ccd_y,
             sky_coord=sky_coord,
             tess_magnitude=source.gaia["tess_mag"][i],
-            exposure_time=source.exposure * u.second,
+            exposure_time=exposure_time,
             primary_aperture_local_background=aperture_photometry_data[0].meta[
                 "primary_aperture_local_background"
             ],
@@ -573,6 +711,7 @@ def generate_light_curves(
             large_aperture_flux_portion=aperture_photometry_data[2].meta[
                 "large_aperture_flux_portion"
             ],
+            psf_local_background=psf_photometry_data.meta["psf_local_background"],
         )
 
         base_light_curve = QTable(
@@ -585,7 +724,8 @@ def generate_light_curves(
             }
         )
 
-        light_curve = ApertureLightCurve(
-            hstack(aperture_photometry_data + [base_light_curve]), meta=light_curve_meta
+        light_curve = LightCurve(
+            hstack([*aperture_photometry_data, psf_photometry_data, base_light_curve]),
+            meta=light_curve_meta,
         )
         yield light_curve

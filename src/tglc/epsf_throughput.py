@@ -3,7 +3,7 @@
 The ePSF fit absorbs TESS's optical throughput loss: toward the camera edge, the fitted PSF's
 integrated response per unit catalog flux is systematically lower. Light curves are normalized
 additively (their good-cadence median is pinned to the catalog-expected flux, see
-`tglc.aperture_photometry.get_normalized_aperture_photometry`), so the median throughput deficit
+`tglc.photometry.aperture.get_normalized_aperture_photometry`), so the median throughput deficit
 is folded into the recorded `local_background` and the multiplicative factor is invisible in the
 product.
 
@@ -31,7 +31,7 @@ import astropy.units as u
 import h5py
 import numpy as np
 
-from tglc.aperture_light_curve import LIGHT_CURVE_APERTURES, ApertureLightCurve
+from tglc.aperture_light_curve import LIGHT_CURVE_APERTURES, LightCurve
 from tglc.epsf import EPSF, get_reference_flux
 from tglc.ffi import FFICutout
 from tglc.io import read_cutout_fits, read_epsf_fits
@@ -43,19 +43,6 @@ from tglc.utils.constants import (
 
 
 logger = logging.getLogger(__name__)
-
-
-def _footprint_frame_shift(coordinate: float, half_size: int) -> int:
-    """
-    Even integer to subtract from a coordinate so its nearest pixel is `half_size + 1` or `+ 2`.
-
-    The shifted star's full PSF footprint then fits in an image of side `2 * half_size + 4`. The
-    shift is even so that the rounding of exact half-pixel positions (banker's rounding in
-    `tglc.epsf.make_tglc_design_matrix` and `tglc.light_curve.get_cutout_window`) picks the same
-    pixels as at the original position.
-    """
-    shift = round(coordinate) - (half_size + 1)
-    return shift - shift % 2
 
 
 def _undo_normalization(normalized_flux: np.ndarray, local_background: float) -> np.ndarray:
@@ -218,16 +205,7 @@ class EPSFThroughput:
         full_weights, window_weights : array
             1D arrays with one entry per PSF parameter.
         """
-        half_size = (self.epsf.psf_size - 1) // 2
-        footprint_side = 2 * half_size + 4
-        shift_x = _footprint_frame_shift(x, half_size)
-        shift_y = _footprint_frame_shift(y, half_size)
-        design_matrix, _ = self.epsf.make_design_matrix(
-            (footprint_side, footprint_side),
-            np.array([[x - shift_x, y - shift_y]]),
-            np.array([1.0]),
-        )
-        pixel_weights = design_matrix.reshape(footprint_side, footprint_side, -1)
+        pixel_weights, shift_x, shift_y = self.epsf.footprint_pixel_weights(x, y)
         # The light curve window is taken from the cutout around the star's nearest pixel; in the
         # footprint frame it is moved by the same shift. Pixels outside the footprint image hold
         # no PSF weight, so clipping the window to it loses nothing.
@@ -362,7 +340,7 @@ class EPSFThroughput:
                 f"{self.cutout_size} px cutout at CCD ({self.ccd_x}, {self.ccd_y})"
             )
 
-    def correct_light_curve(self, light_curve: ApertureLightCurve) -> ApertureLightCurve:
+    def correct_light_curve(self, light_curve: LightCurve) -> LightCurve:
         """
         Divide the ePSF flux fraction out of each aperture's un-normalized flux.
 
@@ -373,6 +351,9 @@ class EPSFThroughput:
         counting the PSF wings outside the light curve window (:meth:`window_fraction`, recorded
         as the `epsf_window_fraction` table metadata). Cadences clipped as non-positive during
         normalization stay NaN.
+
+        PSF photometry columns are copied unchanged: the PSF fit already divides the flux
+        fraction out, relative to its median (see `tglc.photometry.psf`).
 
         Raises
         ------
@@ -416,7 +397,7 @@ class EPSFThroughput:
         Read an HDF5 light curve and divide the ePSF flux fraction out of it.
 
         Same correction as :meth:`correct_light_curve`, using the scalars recorded by
-        `ApertureLightCurve.write_hdf5`. The file is not modified.
+        `LightCurve.write_hdf5`. The file is not modified.
 
         Returns
         -------
@@ -488,7 +469,7 @@ def read_hdf5_raw_flux(file: h5py.File, aperture_name: str) -> u.Quantity:
     Recover an aperture's un-normalized flux from an HDF5 light curve's magnitudes.
 
     Inverts the additive normalization with the scalars recorded by
-    `ApertureLightCurve.write_hdf5`. Cadences clipped as non-positive during normalization are
+    `LightCurve.write_hdf5`. Cadences clipped as non-positive during normalization are
     stored as NaN and stay NaN.
 
     Parameters

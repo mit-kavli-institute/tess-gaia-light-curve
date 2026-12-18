@@ -9,12 +9,6 @@ from hypothesis import given, settings, strategies as st
 import numpy as np
 import pytest
 
-from tglc.aperture_photometry import (
-    get_aperture_limits,
-    get_expected_total_flux,
-    get_flux_portion_in_aperture,
-    measure_aperture_flux,
-)
 from tglc.epsf import EPSF, get_reference_flux
 from tglc.epsf_throughput import EPSFThroughput, read_hdf5_raw_flux
 from tglc.io import write_epsf_fits
@@ -27,6 +21,12 @@ from tglc.light_curve import (
     get_cutout_window,
     get_psf_portion,
     make_target_design_matrix,
+)
+from tglc.photometry.aperture import (
+    get_aperture_limits,
+    get_expected_total_flux,
+    get_flux_portion_in_aperture,
+    measure_aperture_flux,
 )
 from tglc.utils.constants import convert_tess_flux_to_tess_magnitude
 
@@ -485,6 +485,106 @@ def test_correct_flux_rejects_non_positive_fractions(caplog):
     assert "2 cadences have a non-positive ePSF flux fraction" in caplog.text
 
 
+def test_psf_photometry_has_throughput_divided_out(monkeypatch):
+    """The PSF flux of a constant star is flat under a throughput drift, with no correction.
+
+    The per-cadence templates carry the fitted ePSF's response, so the fit divides it out
+    relative to its median. `correct_light_curve` therefore leaves the PSF columns alone.
+    """
+    monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)
+    throughput = np.array([0.7, 0.8, 0.9])
+    cutout, _, fit_epsf = _make_injected_throughput_cutout(throughput)
+    light_curve = next(iter(generate_light_curves(cutout, fit_epsf, Path("/nonexistent"))))
+
+    aperture_flux = light_curve["primary_aperture_flux"].to_value(u.electron)
+    assert np.ptp(aperture_flux) / np.mean(aperture_flux) > 0.15  # the drift is in the image
+    psf_flux = light_curve["psf_flux"].to_value(u.electron)
+    assert np.ptp(psf_flux) / np.mean(psf_flux) < 5e-3
+    np.testing.assert_allclose(
+        psf_flux,
+        get_expected_total_flux(light_curve.meta["tess_magnitude"], cutout.exposure),
+        rtol=1e-4,
+    )
+    np.testing.assert_allclose(
+        light_curve["psf_magnitude"], light_curve.meta["tess_magnitude"], rtol=0, atol=5e-3
+    )
+    # Before normalization the flux sits at the median throughput times the catalog flux
+    unnormalized_flux = psf_flux + light_curve.meta["psf_local_background"].to_value(u.electron)
+    np.testing.assert_allclose(
+        unnormalized_flux,
+        0.8 * get_expected_total_flux(light_curve.meta["tess_magnitude"], cutout.exposure),
+        rtol=1e-2,
+    )
+
+    corrected = EPSFThroughput.from_epsf(fit_epsf).correct_light_curve(light_curve)
+    for column in ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]:
+        np.testing.assert_array_equal(corrected[column], light_curve[column])
+
+
+def test_psf_photometry_recovers_injected_transit(monkeypatch):
+    """A dip in the target alone comes back at its depth, as a fraction of the catalog flux."""
+    monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)
+    relative_flux = np.array([1.0, 1.0, 0.97, 0.95, 1.0, 1.0, 1.0])
+    cutout, true_epsf, _ = _make_injected_throughput_cutout(np.ones(len(relative_flux)))
+    target = 5
+    tic_id = int(cutout.tic["TIC"][target])
+    x, y = cutout.star_positions[target]
+    assert 8 < x < 32 and 8 < y < 32  # the whole footprint is in the cutout
+    target_design_matrix, _ = true_epsf.make_design_matrix(
+        cutout.flux.shape[1:],
+        cutout.star_positions[[target]],
+        cutout.gaia["tess_flux_ratio"].data[[target]],
+    )
+    target_image = (true_epsf.psf_parameters @ target_design_matrix.T).reshape(cutout.flux.shape)
+    cutout.flux = cutout.flux + (relative_flux - 1)[:, None, None] * target_image
+
+    (light_curve,) = generate_light_curves(
+        cutout, true_epsf, Path("/nonexistent"), tic_ids=[tic_id]
+    )
+
+    expected_flux = get_expected_total_flux(light_curve.meta["tess_magnitude"], cutout.exposure)
+    np.testing.assert_allclose(
+        light_curve["psf_flux"].to_value(u.electron) / expected_flux, relative_flux, rtol=1e-6
+    )
+    # The model is exact here, so the fit leaves no residual and next to nothing was subtracted
+    # (the sampled Gaussian's footprint sum is within 1e-5 of the catalog flux).
+    assert abs(light_curve.meta["psf_local_background"].to_value(u.electron)) < 1e-4 * expected_flux
+    assert np.all(light_curve["psf_magnitude_error"] < 1e-6)
+
+
+def test_psf_photometry_recovers_injected_transit_around_saturated_core(monkeypatch):
+    """With the core pixel saturated in some cadences, the dip is still measured from the rest."""
+    monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)
+    relative_flux = np.array([1.0, 1.0, 0.97, 0.95, 1.0, 1.0, 1.0])
+    saturated_cadences = [1, 3, 4]
+    cutout, true_epsf, _ = _make_injected_throughput_cutout(np.ones(len(relative_flux)))
+    target = 5
+    x, y = cutout.star_positions[target]
+    target_design_matrix, _ = true_epsf.make_design_matrix(
+        cutout.flux.shape[1:],
+        cutout.star_positions[[target]],
+        cutout.gaia["tess_flux_ratio"].data[[target]],
+    )
+    target_image = (true_epsf.psf_parameters @ target_design_matrix.T).reshape(cutout.flux.shape)
+    cutout.flux = cutout.flux + (relative_flux - 1)[:, None, None] * target_image
+    # A saturated pixel holds the full well, whatever the star delivered
+    saturation_level = 80_000 * cutout.exposure
+    assert cutout.flux.max() < saturation_level
+    cutout.flux[saturated_cadences, round(y), round(x)] = saturation_level
+
+    (light_curve,) = generate_light_curves(
+        cutout, true_epsf, Path("/nonexistent"), tic_ids=[int(cutout.tic["TIC"][target])]
+    )
+
+    expected_flux = get_expected_total_flux(light_curve.meta["tess_magnitude"], cutout.exposure)
+    np.testing.assert_allclose(
+        light_curve["psf_flux"].to_value(u.electron) / expected_flux, relative_flux, rtol=1e-6
+    )
+    # The apertures hold the saturated pixel, and are dropped or wrong in those cadences
+    small_aperture_flux = light_curve["small_aperture_flux"].to_value(u.electron)
+    assert np.all(~(small_aperture_flux[saturated_cadences] < 2 * expected_flux))
+
+
 @pytest.fixture
 def light_curves(monkeypatch):
     monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)
@@ -640,7 +740,8 @@ def test_hdf5_scalars_invert_normalization(light_curves, tmp_path):
             )
 
 
-def test_hdf5_adds_no_time_series(light_curves, tmp_path):
+def test_hdf5_time_series(light_curves, tmp_path):
+    """The scalars that invert the normalization add no time series to the file."""
     _, _, (light_curve, *_) = light_curves
     path = tmp_path / "lc.h5"
     light_curve.write_hdf5(path)
@@ -663,6 +764,8 @@ def test_hdf5_adds_no_time_series(light_curves, tmp_path):
             "LightCurve/QualityFlag",
             "LightCurve/Background/Value",
             "LightCurve/Background/Error",
+            "LightCurve/PSFPhotometry/RawMagnitude",
+            "LightCurve/PSFPhotometry/RawMagnitudeError",
             *apertures,
         ]
     )
