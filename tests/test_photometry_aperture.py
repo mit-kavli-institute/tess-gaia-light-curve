@@ -1,5 +1,5 @@
 """
-Tests for the tglc.aperture_photometry module, which provides a function for doing aperture photometry
+Tests for the tglc.photometry.aperture module, which provides a function for doing aperture photometry
 on image cutouts.
 """
 
@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from scipy.ndimage import center_of_mass
 
-from tglc.aperture_photometry import (
+from tglc.photometry.aperture import (
     get_flux_portion_in_aperture,
     get_local_background,
     get_normalized_aperture_photometry,

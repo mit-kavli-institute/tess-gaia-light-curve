@@ -18,9 +18,9 @@ from tglc.aperture_light_curve import (
     ApertureLightCurve,
     ApertureLightCurveMetadata,
 )
-from tglc.aperture_photometry import get_normalized_aperture_photometry
 from tglc.epsf import EPSF
 from tglc.ffi import FFICutout
+from tglc.photometry.aperture import get_normalized_aperture_photometry
 from tglc.utils.constants import (
     TESSJD,  # noqa: F401 imported to register the tjd time format
     apply_barycentric_correction,
@@ -216,7 +216,7 @@ def get_psf_portion(target_psf_model: np.ndarray) -> np.ndarray:
     -------
     psf_portion : array
         2D `(height, width)` array on the cutout grid whose entries sum to 1, as required by
-        `tglc.aperture_photometry.get_normalized_aperture_photometry`.
+        `tglc.photometry.aperture.get_normalized_aperture_photometry`.
     """
     return np.nansum(target_psf_model, axis=0) / np.nansum(target_psf_model)
 
@@ -300,7 +300,7 @@ def get_high_background_cadence_mask(epsf: EPSF) -> np.ndarray:
     Cadences whose flat background level deviates from the median by at least 3
     MAD-standard-deviations are flagged, matching the original TGLC filter. The flagged
     cadences are excluded from the photometric normalization in
-    `tglc.aperture_photometry.get_normalized_aperture_photometry`.
+    `tglc.photometry.aperture.get_normalized_aperture_photometry`.
 
     Parameters
     ----------

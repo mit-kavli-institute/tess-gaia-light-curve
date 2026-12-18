@@ -9,12 +9,6 @@ from hypothesis import given, settings, strategies as st
 import numpy as np
 import pytest
 
-from tglc.aperture_photometry import (
-    get_aperture_limits,
-    get_expected_total_flux,
-    get_flux_portion_in_aperture,
-    measure_aperture_flux,
-)
 from tglc.epsf import EPSF, get_reference_flux
 from tglc.epsf_throughput import EPSFThroughput, read_hdf5_raw_flux
 from tglc.io import write_epsf_fits
@@ -27,6 +21,12 @@ from tglc.light_curve import (
     get_cutout_window,
     get_psf_portion,
     make_target_design_matrix,
+)
+from tglc.photometry.aperture import (
+    get_aperture_limits,
+    get_expected_total_flux,
+    get_flux_portion_in_aperture,
+    measure_aperture_flux,
 )
 from tglc.utils.constants import convert_tess_flux_to_tess_magnitude
 

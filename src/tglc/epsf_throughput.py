@@ -3,7 +3,7 @@
 The ePSF fit absorbs TESS's optical throughput loss: toward the camera edge, the fitted PSF's
 integrated response per unit catalog flux is systematically lower. Light curves are normalized
 additively (their good-cadence median is pinned to the catalog-expected flux, see
-`tglc.aperture_photometry.get_normalized_aperture_photometry`), so the median throughput deficit
+`tglc.photometry.aperture.get_normalized_aperture_photometry`), so the median throughput deficit
 is folded into the recorded `local_background` and the multiplicative factor is invisible in the
 product.
 
