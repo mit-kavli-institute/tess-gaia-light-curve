@@ -12,6 +12,7 @@ import numpy as np
 from tglc.pixel_quality import get_fit_saturation_level, get_unusable_pixel_mask
 from tglc.utils._optional_deps import HAS_CUPY
 from tglc.utils.constants import convert_tess_magnitude_to_tess_flux
+from tglc.utils.timing import StageTimer
 
 
 if TYPE_CHECKING:
@@ -274,7 +275,7 @@ full rank: machine precision, the default of the rank-revealing solver in the or
 """
 
 
-def solve_least_squares(augmented_matrix):
+def solve_least_squares(augmented_matrix, timer: StageTimer | None = None):
     """
     Solve a least-squares problem `min |A x - b|`, or report that `A` is rank deficient.
 
@@ -290,6 +291,8 @@ def solve_least_squares(augmented_matrix):
     ----------
     augmented_matrix : array
         `(m, n + 1)` array holding `A` in its first `n` columns and `b` in its last.
+    timer : StageTimer, optional
+        Timer to charge the `"qr"` and `"svd"` stages to.
 
     Returns
     -------
@@ -308,19 +311,24 @@ def solve_least_squares(augmented_matrix):
     failed = xp.full(n_parameters, np.nan)
     if n_rows < n_parameters:
         return failed
+    if timer is None:
+        timer = StageTimer()
 
     # The triangular factor of [A | b] holds A's factor R in its leading block and Q.T @ b in its
     # last column, so Q itself is never formed.
-    triangular = xp.linalg.qr(augmented_matrix, mode="r")
-    if not xp.isfinite(triangular).all():
+    with timer.stage("qr"):
+        triangular = xp.linalg.qr(augmented_matrix, mode="r")
+        factor_is_finite = bool(xp.isfinite(triangular).all())
+    if not factor_is_finite:
         return failed
-    try:
-        u, singular_values, vh = xp.linalg.svd(triangular[:n_parameters, :n_parameters])
-    except np.linalg.LinAlgError:
-        return failed
-    if not singular_values[-1] > EPSF_FIT_RANK_TOLERANCE * singular_values[0]:
-        return failed
-    return vh.T @ ((u.T @ triangular[:n_parameters, n_parameters]) / singular_values)
+    with timer.stage("svd"):
+        try:
+            u, singular_values, vh = xp.linalg.svd(triangular[:n_parameters, :n_parameters])
+        except np.linalg.LinAlgError:
+            return failed
+        if not singular_values[-1] > EPSF_FIT_RANK_TOLERANCE * singular_values[0]:
+            return failed
+        return vh.T @ ((u.T @ triangular[:n_parameters, n_parameters]) / singular_values)
 
 
 def fit_epsf(
@@ -332,6 +340,7 @@ def fit_epsf(
     *,
     flux_mask: np.ndarray | None = None,
     saturation_level: float | None = None,
+    timer: StageTimer | None = None,
 ):
     """
     Find the best-fit ePSF parameters given a design matrix and observed flux values.
@@ -363,6 +372,9 @@ def fit_epsf(
     saturation_level : float | None
         Level in the units of `flux` at or above which the default mask counts a pixel as
         saturated; see :func:`get_default_epsf_flux_mask`.
+    timer : StageTimer, optional
+        Timer to charge the fit's stages to: `"mask"` (choosing the pixels), `"assemble"` (building
+        the weighted matrix), and the `"qr"` and `"svd"` of :func:`solve_least_squares`.
 
     Returns
     -------
@@ -371,19 +383,14 @@ def fit_epsf(
         pixels and regularization left can't determine every parameter (a rank-deficient fit), as
         in the original TGLC package.
     """
-    if flux_mask is None:
-        flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask, saturation_level)
-
-    # Apply the mask before computing uncertainty weights, so that masked zero-flux pixels (which
-    # would have infinite weight) never enter the arithmetic.
-    unmasked_pixels = ~flux_mask.flatten()
-    unmasked_flux = flux.flatten()[unmasked_pixels]
-    flux_uncertainty_scale = 1 / (np.abs(unmasked_flux) ** flux_uncertainty_power)
-
-    # Set up observed vector accounting for regularization
-    observed_vector = np.hstack((unmasked_flux, np.zeros(regularization_dimensions)))
-    uncertainty_scale = np.hstack((flux_uncertainty_scale, np.ones(regularization_dimensions)))
-    unmasked = np.hstack((unmasked_pixels, np.ones(regularization_dimensions, dtype=bool)))
+    if timer is None:
+        timer = StageTimer()
+    with timer.stage("mask"):
+        if flux_mask is None:
+            flux_mask = get_default_epsf_flux_mask(flux, base_flux_mask, saturation_level)
+        unmasked_pixels = ~flux_mask.flatten()
+        unmasked_flux = flux.flatten()[unmasked_pixels]
+        any_pixel_left = unmasked_flux.size > 0
 
     if HAS_CUPY:
         import cupy as cp
@@ -392,17 +399,27 @@ def fit_epsf(
     else:
         xp = np
 
-    if unmasked_flux.size == 0:
+    if not any_pixel_left:
         # Only the regularization rows are left: they would return a PSF of zeros.
         return xp.full(design_matrix.shape[1], np.nan)
 
-    # [A | b] with each row scaled by its weight, built in place to hold the tall matrix once
-    n_parameters = design_matrix.shape[1]
-    augmented_matrix = xp.empty((int(unmasked.sum()), n_parameters + 1), dtype=np.float64)
-    augmented_matrix[:, :n_parameters] = design_matrix[xp.asarray(unmasked)]
-    augmented_matrix[:, n_parameters] = xp.asarray(observed_vector)
-    augmented_matrix *= xp.asarray(uncertainty_scale)[:, np.newaxis]
-    return solve_least_squares(augmented_matrix)
+    with timer.stage("assemble"):
+        # The mask is applied before computing uncertainty weights, so that masked zero-flux
+        # pixels (which would have infinite weight) never enter the arithmetic.
+        flux_uncertainty_scale = 1 / (np.abs(unmasked_flux) ** flux_uncertainty_power)
+
+        # Set up observed vector accounting for regularization
+        observed_vector = np.hstack((unmasked_flux, np.zeros(regularization_dimensions)))
+        uncertainty_scale = np.hstack((flux_uncertainty_scale, np.ones(regularization_dimensions)))
+        unmasked = np.hstack((unmasked_pixels, np.ones(regularization_dimensions, dtype=bool)))
+
+        # [A | b] with each row scaled by its weight, built in place to hold the tall matrix once
+        n_parameters = design_matrix.shape[1]
+        augmented_matrix = xp.empty((int(unmasked.sum()), n_parameters + 1), dtype=np.float64)
+        augmented_matrix[:, :n_parameters] = design_matrix[xp.asarray(unmasked)]
+        augmented_matrix[:, n_parameters] = xp.asarray(observed_vector)
+        augmented_matrix *= xp.asarray(uncertainty_scale)[:, np.newaxis]
+    return solve_least_squares(augmented_matrix, timer)
 
 
 def fit_epsf_for_source(
@@ -412,6 +429,7 @@ def fit_epsf_for_source(
     edge_compression_factor: float,
     flux_uncertainty_power: float,
     use_gpu: bool = True,
+    timer: StageTimer | None = None,
 ):
     """
     Fit an ePSF for each cadence in an :class:`FFICutout`.
@@ -452,16 +470,19 @@ def fit_epsf_for_source(
     logger.debug(
         f"Fitting ePSF for source in {source.camera}-{source.ccd} at {source.ccd_x}, {source.ccd_y}"
     )
+    if timer is None:
+        timer = StageTimer()
     star_positions = source.star_positions
-    design_matrix, regularization_extension_size = make_tglc_design_matrix(
-        source.flux.shape[1:],
-        (psf_size, psf_size),
-        oversample_factor,
-        star_positions,
-        source.gaia["tess_flux_ratio"].data,
-        source.mask.data,
-        edge_compression_factor,
-    )
+    with timer.stage("design_matrix"):
+        design_matrix, regularization_extension_size = make_tglc_design_matrix(
+            source.flux.shape[1:],
+            (psf_size, psf_size),
+            oversample_factor,
+            star_positions,
+            source.gaia["tess_flux_ratio"].data,
+            source.mask.data,
+            edge_compression_factor,
+        )
     flux = source.flux
     # Pixels that are bad in every cadence; each cadence adds its own unusable pixels
     base_flux_mask = source.mask.mask
@@ -470,9 +491,10 @@ def fit_epsf_for_source(
     if use_gpu and HAS_CUPY:
         import cupy as cp
 
-        design_matrix = cp.asarray(design_matrix)
-        flux = cp.asarray(flux)
-        base_flux_mask = cp.asarray(base_flux_mask)
+        with timer.stage("transfer"):
+            design_matrix = cp.asarray(design_matrix)
+            flux = cp.asarray(flux)
+            base_flux_mask = cp.asarray(base_flux_mask)
         xp = cp
     else:
         xp = np
@@ -482,7 +504,9 @@ def fit_epsf_for_source(
     # JIT-ing this loop using numba did not give much performance benefit. Maybe vectorizing would?
     for i in range(flux.shape[0]):
         # `not median > 0` rather than `median <= 0` so that a NaN median is skipped too
-        if not np.nanmedian(flux[i]) > 0:
+        with timer.stage("median"):
+            median_is_positive = bool(np.nanmedian(flux[i]) > 0)
+        if not median_is_positive:
             e_psf[i] = np.nan
             skipped_cadences += 1
             continue
@@ -495,6 +519,7 @@ def fit_epsf_for_source(
                 flux_uncertainty_power,
                 regularization_extension_size,
                 saturation_level=saturation_level,
+                timer=timer,
             )
         except np.linalg.LinAlgError as e:
             logger.warning(f"Error while fitting ePSF: {e}")
@@ -505,7 +530,8 @@ def fit_epsf_for_source(
             " median flux"
         )
     if xp != np:
-        e_psf = e_psf.get()
+        with timer.stage("transfer"):
+            e_psf = e_psf.get()
     return e_psf
 
 
@@ -810,6 +836,7 @@ class EPSF:
         edge_compression_factor: float,
         flux_uncertainty_power: float,
         use_gpu: bool = True,
+        timer: StageTimer | None = None,
     ) -> "EPSF":
         """
         Fit an ePSF for each cadence of an :class:`FFICutout`.
@@ -824,6 +851,7 @@ class EPSF:
             edge_compression_factor,
             flux_uncertainty_power,
             use_gpu=use_gpu,
+            timer=timer,
         )
         return cls(
             array,

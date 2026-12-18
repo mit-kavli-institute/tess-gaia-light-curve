@@ -1,6 +1,7 @@
 """Tests for the `tglc lightcurves` script (`tglc.scripts.light_curves`)."""
 
 import argparse
+import json
 import logging
 from pathlib import Path
 
@@ -10,8 +11,10 @@ from tglc.io import write_cutout_fits, write_epsf_fits
 from tglc.scripts.light_curves import (
     get_requested_tic_ids,
     make_light_curves_main,
+    read_source_and_epsf_and_save_light_curves,
     read_tic_id_file,
 )
+from tglc.utils.manifest import Manifest
 
 from .synthetic_data import make_synthetic_cutout_and_epsf
 
@@ -116,6 +119,7 @@ def _light_curve_args(tmp_path: Path, **overrides) -> argparse.Namespace:
         "tic": None,
         "tic_file": None,
         "light_curve_max_magnitude": None,
+        "timing_file": None,
     }
     settings.update(overrides)
     return argparse.Namespace(**settings)
@@ -182,3 +186,56 @@ def test_make_light_curves_main_warns_about_tic_ids_never_found(
     assert _light_curve_tic_ids(light_curve_directory) == [500002]
     assert "2 of 3 requested TIC IDs were not found" in caplog.text
     assert "500004, 999999" in caplog.text
+
+
+def test_read_source_and_epsf_and_save_light_curves_returns_timing(
+    tmp_path: Path, fake_spacecraft_position
+):
+    light_curve_directory = _make_light_curve_tree(tmp_path)
+    ccd_directory = light_curve_directory.parent
+    source_file = ccd_directory / "source" / "source_0_0.fits"
+    epsf_file = ccd_directory / "epsf" / "epsf_0_0.fits"
+    manifest = Manifest(tmp_path, orbit=ORBIT, camera=1, ccd=1)
+    manifest.ephemerides_directory.mkdir(exist_ok=True)
+    manifest.light_curve_directory.mkdir(exist_ok=True)
+
+    def run():
+        return read_source_and_epsf_and_save_light_curves(
+            (source_file, epsf_file), manifest=manifest, replace=False
+        )
+
+    produced_tic_ids, timing = run()
+
+    assert produced_tic_ids == []  # none were requested by TIC ID
+    assert (timing.step, timing.name, timing.device) == ("lightcurves", "source_0_0.fits", "cpu")
+    # One extract call per light curve, and the one that finds there are no more
+    assert timing.stage_calls == {"read": 1, "extract": 4, "write": 3}
+    assert timing.products == 3
+    assert timing.total_seconds >= sum(timing.stage_seconds.values())
+    assert timing.bytes_read == source_file.stat().st_size + epsf_file.stat().st_size
+    light_curve_files = list(light_curve_directory.glob("*.h5"))
+    assert timing.bytes_written == sum(file.stat().st_size for file in light_curve_files)
+
+    # Existing light curves are extracted again but not written
+    _, timing = run()
+    assert timing.stage_calls == {"read": 1, "extract": 4}
+    assert (timing.products, timing.bytes_written, timing.io_seconds) == (
+        0,
+        0,
+        timing.stage_seconds["read"],
+    )
+
+
+def test_make_light_curves_main_logs_timing_and_appends_to_timing_file(
+    tmp_path: Path, fake_spacecraft_position, caplog
+):
+    _make_light_curve_tree(tmp_path)
+    timing_file = tmp_path / "timing.jsonl"
+
+    with caplog.at_level(logging.INFO):
+        make_light_curves_main(_light_curve_args(tmp_path, timing_file=timing_file))
+
+    assert "Timing of light curves for 1-1: 1 cutouts" in caplog.text
+    (row,) = [json.loads(line) for line in timing_file.read_text().splitlines()]
+    assert (row["step"], row["name"], row["products"]) == ("lightcurves", "source_0_0.fits", 3)
+    assert set(row["stage_seconds"]) == {"read", "extract", "write"}

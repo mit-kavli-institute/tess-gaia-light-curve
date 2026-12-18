@@ -126,6 +126,33 @@ tglc backfill-epsf-headers -o 223 -n 8
 
 The flux fraction is the target-only ePSF model summed over the full PSF footprint, divided by the target's catalog-expected flux. It depends on the cutout and cadence, not on the target's magnitude.
 
+### Timing
+
+`tglc epsfs` and `tglc lightcurves` log, for each CCD, how the time was spent:
+
+```
+Timing of ePSF fits for 1-1: 196 cutouts, 3105.20 s of worker time in 801.33 s (14.7 cutouts/min, 4 workers 97% busy); 2.94 ms per fit or light curve
+  compute 93.1%, I/O 6.9% (read 5.2% at 310.4 MB/s, write 1.7% at 41.0 MB/s)
+  stages: qr 61.2%, svd 14.0%, assemble 9.8%, read 5.2%, ...
+```
+
+(The numbers above only illustrate the format.) Worker time is what the worker processes spent on
+cutouts; "busy" is its share of the wall-clock time times the number of workers, the rest being
+start-up, waiting, and passing results between processes. I/O is reading the input files and
+writing the output files; everything else counts as compute. The stages are:
+
+- `tglc epsfs`: `read`, `design_matrix`, `transfer` (copies to and from the GPU), then per cadence
+  `median` (the check for a positive median flux), `mask`, `assemble` (the weighted fit matrix),
+  `qr` and `svd`, and finally `write`. On a GPU each stage waits for the device before its clock
+  stops, so that queued work is charged to the stage that asked for it.
+- `tglc lightcurves`: `read` (cutout and ePSF), `extract` and `write`. `extract` includes loading
+  the spacecraft ephemeris, which may be fetched over the network the first time.
+
+`other` is time outside every stage. Pass `--timing-file timing.jsonl` to also append one JSON
+object per cutout, with the seconds and call count of each stage, `io_seconds`, `compute_seconds`,
+file sizes, the device (`cpu` or `gpu:<index>`) and the worker's process ID. The same file can be
+used for both commands and for several runs; each record names its `step`.
+
 ## Development
 
 If you want to work directly with this code base, clone the repository, create a virtual environment, and install the project in editable mode. The `[dev]` extra pulls in `pyticdb`, which lives on the MIT-Kavli PyPI index, so the index needs to be passed to `pip` with `--extra-index-url`.

@@ -10,6 +10,7 @@ import logging
 import multiprocessing
 from pathlib import Path
 import re
+import time
 
 import numpy as np
 
@@ -19,6 +20,13 @@ from tglc.io import read_cutout_fits
 from tglc.utils._optional_deps import HAS_CUPY
 from tglc.utils.manifest import Manifest
 from tglc.utils.mapping import iterate_with_progress_bar, pool_map_if_multiprocessing
+from tglc.utils.timing import (
+    CutoutTiming,
+    StageTimer,
+    append_timing_records,
+    get_gpu_synchronize,
+    summarize_timings,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -44,17 +52,25 @@ def read_source_and_fit_and_save_epsf(
 
     Returns
     -------
-    unfit_cadence_summary : tuple[str, int, int, int, int] | None
-        `(source file name, cadences without a fit, total cadences, first unfit cadence index, last
-        unfit cadence index)`, with both indices `-1` if every cadence was fit. `None` if the ePSF
-        file already exists and was not replaced. Returned rather than logged so that the parent
-        process can report it: log records from "spawn" pool workers are dropped.
+    result : tuple[tuple[str, int, int, int, int], CutoutTiming] | None
+        `None` if the ePSF file already exists and was not replaced. Otherwise two items, returned
+        rather than logged so that the parent process can report them: log records from "spawn"
+        pool workers are dropped.
+
+        - `(source file name, cadences without a fit, total cadences, first unfit cadence index,
+          last unfit cadence index)`, with both indices `-1` if every cadence was fit.
+        - The timing of this cutout. Its stages are `"read"` and `"write"` (file I/O) and those of
+          :func:`tglc.epsf.fit_epsf_for_source`.
     """
     source_file, epsf_output_file = source_and_epsf_files
     if not replace and epsf_output_file.is_file():
         logger.debug(f"ePSF file {epsf_output_file.resolve()} exists and will not be overwritten")
         return None
-    source: FFICutout = read_cutout_fits(source_file)
+    timing = CutoutTiming(step="epsfs", name=source_file.name)
+    start = time.perf_counter()
+    timer = StageTimer()
+    with timer.stage("read"):
+        source: FFICutout = read_cutout_fits(source_file)
 
     process_name = multiprocessing.current_process().name
     pool_worker_name_match = re.match(r".*PoolWorker-(\d+)", process_name)
@@ -86,6 +102,9 @@ def read_source_and_fit_and_save_epsf(
             logger.debug(f"Non-pool process {process_name} using CPU")
 
     with cuda_device_context:
+        if cuda_device is not None:
+            timing.device = f"gpu:{cuda_device}"
+            timer.synchronize = get_gpu_synchronize()
         epsf = EPSF.from_cutout_fit(
             source,
             psf_size=psf_size,
@@ -93,19 +112,30 @@ def read_source_and_fit_and_save_epsf(
             edge_compression_factor=edge_compression_factor,
             flux_uncertainty_power=flux_uncertainty_power,
             use_gpu=use_gpu,
+            timer=timer,
         )
-    epsf.to_fits(epsf_output_file)
+    timer.synchronize = None
+    with timer.stage("write"):
+        epsf.to_fits(epsf_output_file)
+
+    timing.total_seconds = time.perf_counter() - start
+    timing.stage_seconds = timer.seconds
+    timing.stage_calls = timer.calls
+    timing.bytes_read = source_file.stat().st_size
+    timing.bytes_written = epsf_output_file.stat().st_size
+    timing.cadences = epsf.n_cadences
+    timing.products = timer.calls.get("mask", 0)
 
     unfit_cadences = np.nonzero(epsf.failed_cadence_mask)[0]
     if len(unfit_cadences) == 0:
-        return (source_file.name, 0, epsf.n_cadences, -1, -1)
+        return (source_file.name, 0, epsf.n_cadences, -1, -1), timing
     return (
         source_file.name,
         len(unfit_cadences),
         epsf.n_cadences,
         int(unfit_cadences[0]),
         int(unfit_cadences[-1]),
-    )
+    ), timing
 
 
 def make_epsfs_main(args: argparse.Namespace):
@@ -158,7 +188,9 @@ def make_epsfs_main(args: argparse.Namespace):
         unfit_cadence_total = 0
         cutouts_with_unfit_cadences = 0
         cutouts_fit = 0
-        for unfit_cadence_summary in iterate_with_progress_bar(
+        timings = []
+        start = time.perf_counter()
+        for result in iterate_with_progress_bar(
             pool_map_if_multiprocessing(
                 fit_and_save_epsf_with_argparse_args,
                 zip(ccd_source_files, ccd_epsf_files, strict=True),
@@ -170,8 +202,12 @@ def make_epsfs_main(args: argparse.Namespace):
             unit="cutout",
             total=len(ccd_source_files),
         ):
-            if unfit_cadence_summary is None:
+            if result is None:
                 continue
+            unfit_cadence_summary, timing = result
+            timings.append(timing)
+            if args.timing_file is not None:
+                append_timing_records(args.timing_file, [timing])
             cutouts_fit += 1
             source_name, unfit_cadences, cadences, first_unfit, last_unfit = unfit_cadence_summary
             if unfit_cadences > 0:
@@ -187,6 +223,9 @@ def make_epsfs_main(args: argparse.Namespace):
                 f"ePSFs for {camera}-{ccd}: {unfit_cadence_total} cadences without a fit across"
                 f" {cutouts_with_unfit_cadences} of {cutouts_fit} cutouts"
             )
+        if len(timings) > 0:
+            summary = summarize_timings(timings, time.perf_counter() - start, args.nprocs)
+            logger.info(f"Timing of ePSF fits for {camera}-{ccd}: {summary}")
 
 
 if __name__ == "__main__":
