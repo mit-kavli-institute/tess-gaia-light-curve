@@ -22,10 +22,12 @@ from tglc.epsf import EPSF
 from tglc.ffi import FFICutout
 from tglc.photometry.aperture import get_normalized_aperture_photometry
 from tglc.photometry.psf import (
+    PSF_FIT_SATURATION_DILATION,
+    PSF_FIT_SATURATION_RATE,
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
-    get_saturated_cadence_mask,
     get_template_total,
+    get_unusable_pixel_mask,
 )
 from tglc.utils.constants import (
     TESSJD,  # noqa: F401 imported to register the tjd time format
@@ -357,6 +359,43 @@ def get_cutout_for_light_curve(
     return cutout.flux, cutout.target_x, cutout.target_y, cutout.psf_portion
 
 
+def get_unusable_pixel_mask_for_window(
+    flux: np.ndarray, window: CutoutWindow, saturation_level: float | None
+) -> np.ndarray:
+    """
+    Per-cadence mask of the pixels in a window that a PSF fit should leave out.
+
+    `tglc.photometry.psf.get_unusable_pixel_mask` for a window of a larger image. Saturated pixels
+    next to the window count: the mask is the one made for the whole image, cropped to the window.
+
+    Parameters
+    ----------
+    flux : array
+        Time series of images as observed, with shape `(t, n, m)`.
+    window : CutoutWindow
+        Window within the images.
+    saturation_level : float | None
+        Saturation level in the units of `flux`; `None` turns the saturation check off.
+
+    Returns
+    -------
+    unusable : array
+        Boolean mask with shape `(t, *window.shape)`.
+    """
+    margin = PSF_FIT_SATURATION_DILATION
+    bottom, left = max(window.bottom - margin, 0), max(window.left - margin, 0)
+    top, right = window.top + margin, window.right + margin
+    # Copy the window out of the image cube first: the mask reads it several times, and each pass
+    # over a slice of the cube is slow.
+    raw_window = np.ascontiguousarray(flux[:, bottom:top, left:right])
+    unusable = get_unusable_pixel_mask(raw_window, saturation_level, margin)
+    return unusable[
+        :,
+        window.bottom - bottom : window.top - bottom,
+        window.left - left : window.right - left,
+    ]
+
+
 def get_high_background_cadence_mask(epsf: EPSF) -> np.ndarray:
     """
     Flag cadences with an outlying flat-background level in the fitted ePSF.
@@ -538,6 +577,7 @@ def generate_light_curves(
     normalization_quality_flags = np.array(source.quality) | high_background_points
     bad_pixels = np.ma.getmaskarray(source.mask)
     exposure_time = source.exposure * u.second
+    psf_fit_saturation_level = (PSF_FIT_SATURATION_RATE * exposure_time).to_value(u.electron)
 
     # These are used for all light curves
     model_background = get_background_model(epsf, design_matrix, source.flux.shape[1:])
@@ -626,12 +666,11 @@ def generate_light_curves(
             normalization_quality_flags,
             source.gaia["tess_mag"][i],
             exposure_time,
+            # Bad pixels and leftover contamination are left out of every cadence; saturated
+            # pixels and their neighbours out of the cadences they are saturated in.
             pixel_mask=get_ring_outlier_mask(light_curve_cutout)
-            | bad_pixels[window.bottom : window.top, window.left : window.right],
-            saturated_cadences=get_saturated_cadence_mask(
-                source.flux[:, window.bottom : window.top, window.left : window.right],
-                source.exposure,
-            ),
+            | bad_pixels[window.bottom : window.top, window.left : window.right]
+            | get_unusable_pixel_mask_for_window(source.flux, window, psf_fit_saturation_level),
         )
 
         # Background light curve is the background level at the star's location

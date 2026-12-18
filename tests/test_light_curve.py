@@ -27,13 +27,17 @@ from tglc.light_curve import (
     get_design_matrix_rows_for_window,
     get_high_background_cadence_mask,
     get_psf_portion,
+    get_unusable_pixel_mask_for_window,
     make_field_design_matrix,
     make_target_design_matrix,
 )
 from tglc.photometry.psf import (
+    PSF_FIT_SATURATION_RATE,
+    fit_psf_flux,
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
     get_template_total,
+    get_unusable_pixel_mask,
 )
 
 from .synthetic_data import (
@@ -41,6 +45,10 @@ from .synthetic_data import (
     make_synthetic_cutout_and_peaked_epsf,
     make_synthetic_epsf,
 )
+
+
+SATURATION_LEVEL = 80_000 * 200
+"""Level in electrons at which the PSF fit drops a pixel of the 200 s synthetic cutout."""
 
 
 def _make_full_design_matrix(cutout, epsf):
@@ -172,7 +180,9 @@ def test_generate_light_curves_psf_photometry(fake_spacecraft_position):
             cutout.quality | get_high_background_cadence_mask(epsf),
             cutout.gaia["tess_mag"][star_index],
             cutout.exposure * u.second,
-            pixel_mask=get_ring_outlier_mask(decontaminated.flux) | bad_pixels,
+            pixel_mask=get_ring_outlier_mask(decontaminated.flux)
+            | bad_pixels
+            | get_unusable_pixel_mask_for_window(cutout.flux, window, SATURATION_LEVEL),
         )
         for column in expected.colnames:
             np.testing.assert_array_equal(light_curve[column], expected[column])
@@ -182,17 +192,81 @@ def test_generate_light_curves_psf_photometry(fake_spacecraft_position):
     assert cutout.mask.mask[1:6, 0:5].any()
 
 
-def test_generate_light_curves_psf_photometry_is_nan_when_saturated(fake_spacecraft_position):
+def test_generate_light_curves_psf_photometry_fits_around_saturated_pixels(
+    fake_spacecraft_position,
+):
+    """A saturated pixel and its neighbours are left out of the fit in that cadence only."""
     cutout, epsf = make_synthetic_cutout_and_peaked_epsf()
-    # 200,000 e- per 2 s integration over the 200 s exposure, in one pixel of the first star's
-    # window in one cadence
-    cutout.flux[2, 3, 2] = 2.5e7
+    reference, *_ = generate_light_curves(cutout, epsf, Path("/nonexistent"))
+    assert (PSF_FIT_SATURATION_RATE * cutout.exposure * u.second).to_value(u.electron) == (
+        SATURATION_LEVEL
+    )
+    # In cadence 2, the pixel at the first star's position (2.5, 3.5) and the one just outside
+    # the right edge of its window (columns 0-4, rows 2-6)
+    cutout.flux[2, 4, 2] = SATURATION_LEVEL
+    cutout.flux[2, 5, 5] = 2 * SATURATION_LEVEL
 
     first, second, _ = generate_light_curves(cutout, epsf, Path("/nonexistent"))
 
-    for column in ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]:
-        np.testing.assert_array_equal(np.isnan(first[column]), [False, False, True, False, False])
+    psf_columns = ["psf_flux", "psf_flux_error", "psf_magnitude", "psf_magnitude_error"]
+    for column in psf_columns:
+        assert np.isfinite(first[column]).all()
         assert np.isfinite(second[column]).all()
+    # The aperture sums the saturated pixel
+    assert first["large_aperture_flux"][2] > 2 * reference["large_aperture_flux"][2]
+
+    # The fit of that cadence is the fit without the five pixels around (2, 4) and the window's
+    # pixel next to (5, 5); the garbage they hold doesn't reach it
+    design_matrix, star_positions = _make_full_design_matrix(cutout, epsf)
+    decontaminated = decontaminate_cutout(cutout.flux, epsf, design_matrix, *star_positions[0], 1.0)
+    window = decontaminated.window
+    assert (window.left, window.right, window.bottom, window.top) == (0, 5, 2, 7)
+    dropped = np.zeros((5, 5), dtype=bool)
+    dropped[2, 1:4] = dropped[1:4, 2] = True  # window rows are cutout rows minus 2
+    dropped[3, 4] = True
+    per_cadence_mask = get_unusable_pixel_mask_for_window(cutout.flux, window, SATURATION_LEVEL)
+    np.testing.assert_array_equal(per_cadence_mask[2], dropped)
+    assert not per_cadence_mask[[0, 1, 3, 4]].any()
+    static_mask = get_ring_outlier_mask(decontaminated.flux) | cutout.mask.mask[2:7, 0:5]
+    template_total = get_template_total(epsf.footprint_flux(*star_positions[0]))
+    templates = decontaminated.target_model / template_total
+    local_background = first.meta["psf_local_background"].to_value(u.electron)
+    unnormalized_flux = first["psf_flux"].to_value(u.electron) + local_background
+    expected_flux, expected_error = fit_psf_flux(
+        decontaminated.flux, templates, static_mask | dropped
+    )
+    np.testing.assert_allclose(unnormalized_flux[2], expected_flux[2], rtol=1e-12)
+    np.testing.assert_allclose(first["psf_flux_error"][2].value, expected_error[2], rtol=1e-12)
+    unmasked_flux, _ = fit_psf_flux(decontaminated.flux, templates, static_mask)
+    np.testing.assert_allclose(unnormalized_flux[[0, 1, 3, 4]], unmasked_flux[[0, 1, 3, 4]])
+    assert not np.isclose(unmasked_flux[2], expected_flux[2], rtol=0.5)
+
+
+@pytest.mark.parametrize(
+    "window",
+    [CutoutWindow(3, 8, 4, 9), CutoutWindow(0, 5, 0, 5), CutoutWindow(7, 12, 5, 10)],
+    ids=["interior", "bottom_left_corner", "right_edge"],
+)
+def test_get_unusable_pixel_mask_for_window_is_cropped_full_image_mask(window):
+    rng = np.random.default_rng(11)
+    flux = rng.uniform(1.0, 100.0, size=(6, 10, 12))
+    flux[rng.random(flux.shape) < 0.05] = 150.0
+    flux[rng.random(flux.shape) < 0.02] = np.nan
+
+    mask = get_unusable_pixel_mask_for_window(flux, window, 120.0)
+
+    full_image_mask = get_unusable_pixel_mask(flux, 120.0)
+    np.testing.assert_array_equal(
+        mask, full_image_mask[:, window.bottom : window.top, window.left : window.right]
+    )
+    assert mask.any() and not mask.all()
+    # Without the margin, saturated pixels next to the window would be missed
+    assert not np.array_equal(
+        mask,
+        get_unusable_pixel_mask(
+            flux[:, window.bottom : window.top, window.left : window.right], 120.0
+        ),
+    )
 
 
 def test_generate_light_curves_psf_photometry_is_nan_for_failed_epsf_cadences(

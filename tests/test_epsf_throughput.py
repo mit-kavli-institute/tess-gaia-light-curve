@@ -552,6 +552,39 @@ def test_psf_photometry_recovers_injected_transit(monkeypatch):
     assert np.all(light_curve["psf_magnitude_error"] < 1e-6)
 
 
+def test_psf_photometry_recovers_injected_transit_around_saturated_core(monkeypatch):
+    """With the core pixel saturated in some cadences, the dip is still measured from the rest."""
+    monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)
+    relative_flux = np.array([1.0, 1.0, 0.97, 0.95, 1.0, 1.0, 1.0])
+    saturated_cadences = [1, 3, 4]
+    cutout, true_epsf, _ = _make_injected_throughput_cutout(np.ones(len(relative_flux)))
+    target = 5
+    x, y = cutout.star_positions[target]
+    target_design_matrix, _ = true_epsf.make_design_matrix(
+        cutout.flux.shape[1:],
+        cutout.star_positions[[target]],
+        cutout.gaia["tess_flux_ratio"].data[[target]],
+    )
+    target_image = (true_epsf.psf_parameters @ target_design_matrix.T).reshape(cutout.flux.shape)
+    cutout.flux = cutout.flux + (relative_flux - 1)[:, None, None] * target_image
+    # A saturated pixel holds the full well, whatever the star delivered
+    saturation_level = 80_000 * cutout.exposure
+    assert cutout.flux.max() < saturation_level
+    cutout.flux[saturated_cadences, round(y), round(x)] = saturation_level
+
+    (light_curve,) = generate_light_curves(
+        cutout, true_epsf, Path("/nonexistent"), tic_ids=[int(cutout.tic["TIC"][target])]
+    )
+
+    expected_flux = get_expected_total_flux(light_curve.meta["tess_magnitude"], cutout.exposure)
+    np.testing.assert_allclose(
+        light_curve["psf_flux"].to_value(u.electron) / expected_flux, relative_flux, rtol=1e-6
+    )
+    # The apertures hold the saturated pixel, and are dropped or wrong in those cadences
+    small_aperture_flux = light_curve["small_aperture_flux"].to_value(u.electron)
+    assert np.all(~(small_aperture_flux[saturated_cadences] < 2 * expected_flux))
+
+
 @pytest.fixture
 def light_curves(monkeypatch):
     monkeypatch.setattr("tglc.light_curve.get_tess_spacecraft_position", _fake_spacecraft_position)

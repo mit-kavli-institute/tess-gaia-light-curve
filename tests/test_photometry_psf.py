@@ -4,6 +4,7 @@ import astropy.units as u
 from hypothesis import given, settings, strategies as st
 import numpy as np
 import pytest
+from scipy.ndimage import binary_dilation
 
 from tglc.photometry.aperture import get_expected_total_flux
 from tglc.photometry.psf import (
@@ -11,8 +12,8 @@ from tglc.photometry.psf import (
     get_background_plane_basis,
     get_normalized_psf_photometry,
     get_ring_outlier_mask,
-    get_saturated_cadence_mask,
     get_template_total,
+    get_unusable_pixel_mask,
 )
 from tglc.utils.constants import convert_tess_flux_to_tess_magnitude
 
@@ -74,10 +75,11 @@ def _fit_problems(draw, max_masked: int = 12):
 
 def _oracle_fit(images, templates, pixel_mask):
     """Four-parameter least-squares fit of each cadence with `np.linalg.lstsq`."""
-    used = ~pixel_mask.ravel()
-    plane = get_background_plane_basis(images.shape[1:])[used]
+    pixel_masks = np.broadcast_to(pixel_mask, images.shape)
     flux, flux_error = [], []
-    for image, template in zip(images, templates, strict=True):
+    for image, template, mask in zip(images, templates, pixel_masks, strict=True):
+        used = ~mask.ravel()
+        plane = get_background_plane_basis(images.shape[1:])[used]
         design = np.column_stack((template.ravel()[used], plane))
         solution, *_ = np.linalg.lstsq(design, image.ravel()[used], rcond=None)
         residual = image.ravel()[used] - design @ solution
@@ -117,6 +119,69 @@ def test_fit_psf_flux_matches_least_squares_oracle(problem, seed):
 
     np.testing.assert_allclose(fitted_flux, oracle_flux, rtol=1e-7, atol=1e-6)
     np.testing.assert_allclose(fitted_error, oracle_error, rtol=1e-6)
+
+
+@st.composite
+def _per_cadence_masks(draw, n_cadences: int, max_masked: int = 12):
+    """A `(t, 5, 5)` mask leaving out different pixels in different cadences."""
+    masks = np.zeros((n_cadences, 25), dtype=bool)
+    for cadence in range(n_cadences):
+        masks[cadence, draw(st.lists(st.integers(0, 24), max_size=max_masked, unique=True))] = True
+    return masks.reshape(n_cadences, *SHAPE)
+
+
+@settings(deadline=None)
+@given(st.data(), st.integers(0, 2**32 - 1))
+def test_fit_psf_flux_with_per_cadence_masks_matches_least_squares_oracle(data, seed):
+    templates, flux, planes, _ = data.draw(_fit_problems())
+    # Repeat the cadences so that some share a mask and some don't
+    repeats = data.draw(st.integers(1, 3))
+    templates, flux, planes = (
+        np.tile(a, (repeats, *[1] * (a.ndim - 1))) for a in (templates, flux, planes)
+    )
+    pixel_masks = data.draw(_per_cadence_masks(len(flux)))
+    if repeats > 1:
+        pixel_masks[-1] = pixel_masks[0]
+    noise = np.random.default_rng(seed).normal(0, 50.0, size=templates.shape)
+    images = flux[:, None, None] * templates + planes + noise
+    # What a masked pixel holds must not matter
+    images[pixel_masks] = np.nan
+
+    fitted_flux, fitted_error = fit_psf_flux(images, templates, pixel_masks)
+    oracle_flux, oracle_error = _oracle_fit(np.nan_to_num(images), templates, pixel_masks)
+
+    np.testing.assert_allclose(fitted_flux, oracle_flux, rtol=1e-7, atol=1e-6)
+    np.testing.assert_allclose(fitted_error, oracle_error, rtol=1e-6)
+
+
+@settings(deadline=None)
+@given(_fit_problems())
+def test_fit_psf_flux_same_mask_every_cadence_equals_static_mask(problem):
+    templates, flux, planes, pixel_mask = problem
+    images = flux[:, None, None] * templates + planes + np.sin(np.arange(25)).reshape(SHAPE)
+
+    np.testing.assert_array_equal(
+        fit_psf_flux(images, templates, np.broadcast_to(pixel_mask, images.shape)),
+        fit_psf_flux(images, templates, pixel_mask),
+    )
+
+
+def test_fit_psf_flux_per_cadence_mask_only_changes_its_cadences():
+    templates = _gaussian_templates(np.full((4, 2), [2.1, 1.9]), np.ones(4))
+    images = 10.0 * templates + np.cos(np.arange(100)).reshape(4, *SHAPE)
+    pixel_masks = np.zeros((4, *SHAPE), dtype=bool)
+    pixel_masks[1, 2, 1:4] = True
+    pixel_masks[3, 2, 1:4] = True
+
+    flux, flux_error = fit_psf_flux(images, templates, pixel_masks)
+    unmasked_flux, unmasked_error = fit_psf_flux(images, templates)
+    masked_flux, masked_error = fit_psf_flux(images, templates, pixel_masks[1])
+
+    np.testing.assert_array_equal(flux[[0, 2]], unmasked_flux[[0, 2]])
+    np.testing.assert_array_equal(flux_error[[0, 2]], unmasked_error[[0, 2]])
+    np.testing.assert_array_equal(flux[[1, 3]], masked_flux[[1, 3]])
+    np.testing.assert_array_equal(flux_error[[1, 3]], masked_error[[1, 3]])
+    assert not np.array_equal(flux[[1, 3]], unmasked_flux[[1, 3]])
 
 
 @settings(deadline=None)
@@ -200,15 +265,28 @@ def test_fit_psf_flux_nan_template_cadence_is_nan():
     np.testing.assert_allclose(flux[1], 10.0)
 
 
-@pytest.mark.parametrize("n_used", [0, 3, 4])
-def test_fit_psf_flux_needs_more_pixels_than_parameters(n_used):
+@pytest.mark.parametrize("used_pixels", [[], [0, 6, 12], [0, 1, 2, 3, 4], [2, 7, 12, 17, 22]])
+def test_fit_psf_flux_is_nan_when_pixels_cannot_determine_the_plane(used_pixels):
+    """Too few pixels, or pixels all in one row or column."""
     templates = _gaussian_templates(np.full((2, 2), 2.0), np.ones(2))
     pixel_mask = np.ones(25, dtype=bool)
-    pixel_mask[:n_used] = False
+    pixel_mask[used_pixels] = False
 
     flux, flux_error = fit_psf_flux(10.0 * templates, templates, pixel_mask.reshape(SHAPE))
 
     assert np.isnan(flux).all() and np.isnan(flux_error).all()
+
+
+def test_fit_psf_flux_with_four_pixels_has_flux_but_no_error():
+    templates = _gaussian_templates(np.full((2, 2), [2.2, 1.9]), np.ones(2))
+    images = 10.0 * templates + _planes(np.array([[1.0, -2.0, 3.0]] * 2))
+    pixel_mask = np.ones(25, dtype=bool)
+    pixel_mask[[6, 8, 12, 17]] = False
+
+    flux, flux_error = fit_psf_flux(images, templates, pixel_mask.reshape(SHAPE))
+
+    np.testing.assert_allclose(flux, 10.0)
+    assert np.isnan(flux_error).all()
 
 
 @pytest.mark.parametrize("coefficients", [(0.0, 0.0, 2.0), (1.5, -0.5, 3.0), (0.0, 0.0, 0.0)])
@@ -291,16 +369,71 @@ def test_get_template_total_is_median_of_finite_sums():
     assert np.isnan(get_template_total(np.array([])))
 
 
-def test_get_saturated_cadence_mask_is_per_pixel():
-    # 200,000 e- per 2 s integration is 2e7 e- in a 200 s exposure
-    raw_images = np.full((4, 5, 5), 1e6)
-    raw_images[1, 0, 4] = 2.1e7
-    raw_images[2, 2, 2] = 2.0e7  # at the level, not above it
-    raw_images[3, 1, 1] = np.nan
+def _upstream_pixel_mask(flux, saturation_limit, saturation_dilation=1):
+    """`build_pixel_mask` of the original TGLC package, for one image and no base mask."""
+    mask = ~np.isfinite(flux) | (flux == 0)
+    saturated = np.isfinite(flux) & (flux >= saturation_limit)
+    if saturation_dilation:
+        saturated = binary_dilation(saturated, iterations=int(saturation_dilation))
+    return mask | saturated
 
+
+def test_get_unusable_pixel_mask_flags_saturated_pixels_and_their_neighbours():
+    raw_images = np.full((3, 5, 5), 100.0)
+    raw_images[1, 2, 2] = 150.0  # a pixel at the level is saturated
+    raw_images[2, 0, 4] = 500.0
+    nothing = np.zeros((5, 5), dtype=bool)
+    cross = nothing.copy()
+    cross[2, 1:4] = cross[1:4, 2] = True
+    corner = nothing.copy()
+    corner[0, 3:] = corner[1, 4] = True
+
+    unusable = get_unusable_pixel_mask(raw_images, 150.0)
+
+    # Each cadence has its own mask: saturation doesn't spread to the cadences around it
+    np.testing.assert_array_equal(unusable, np.stack([nothing, cross, corner]))
     np.testing.assert_array_equal(
-        get_saturated_cadence_mask(raw_images, 200.0), [False, True, False, False]
+        get_unusable_pixel_mask(raw_images, 150.1), np.stack([nothing, nothing, corner])
     )
+
+
+def test_get_unusable_pixel_mask_flags_non_finite_and_zero_pixels_without_spreading():
+    raw_images = np.full((1, 5, 5), 100.0)
+    raw_images[0, 0, 0] = np.nan
+    raw_images[0, 2, 2] = np.inf
+    raw_images[0, 4, 4] = 0.0
+    raw_images[0, 3, 0] = -10.0  # negative flux is usable
+    expected = np.zeros((1, 5, 5), dtype=bool)
+    expected[0, 0, 0] = expected[0, 2, 2] = expected[0, 4, 4] = True
+
+    np.testing.assert_array_equal(get_unusable_pixel_mask(raw_images, 1e9), expected)
+    np.testing.assert_array_equal(get_unusable_pixel_mask(raw_images, None), expected)
+
+
+def test_get_unusable_pixel_mask_dilation_steps():
+    raw_images = np.full((1, 7, 7), 1.0)
+    raw_images[0, 3, 3] = 9.0
+
+    assert get_unusable_pixel_mask(raw_images, 5.0, saturation_dilation=0).sum() == 1
+    assert get_unusable_pixel_mask(raw_images, 5.0).sum() == 5
+    assert get_unusable_pixel_mask(raw_images, 5.0, saturation_dilation=2).sum() == 13
+    assert get_unusable_pixel_mask(raw_images, None).sum() == 0
+
+
+@settings(deadline=None)
+@given(st.integers(0, 2**32 - 1), st.integers(0, 2), st.floats(0.0, 0.3))
+def test_get_unusable_pixel_mask_matches_upstream_rule_cadence_by_cadence(
+    seed, dilation, bad_share
+):
+    rng = np.random.default_rng(seed)
+    raw_images = rng.uniform(1.0, 100.0, size=(4, 9, 8))
+    raw_images[rng.random(raw_images.shape) < bad_share] = rng.choice([np.nan, 0.0, 150.0])
+    raw_images[rng.random(raw_images.shape) < 0.05] = 150.0
+
+    unusable = get_unusable_pixel_mask(raw_images, 120.0, dilation)
+
+    for cadence_mask, image in zip(unusable, raw_images, strict=True):
+        np.testing.assert_array_equal(cadence_mask, _upstream_pixel_mask(image, 120.0, dilation))
 
 
 #######################################################################
@@ -378,23 +511,22 @@ def test_get_normalized_psf_photometry_normalizes_with_good_cadences_only():
     assert np.all(table["psf_magnitude"][2:] < TMAG)
 
 
-def test_get_normalized_psf_photometry_saturated_cadences_are_nan():
-    images, templates, template_total = _photometry_inputs(np.array([1.0, 3.0, 1.0, 1.0]))
-    saturated = np.array([False, True, False, False])
+def test_get_normalized_psf_photometry_fits_around_per_cadence_masked_pixels():
+    relative_flux = np.array([1.0, 0.9, 1.0, 1.0])
+    images, templates, template_total = _photometry_inputs(relative_flux)
+    pixel_masks = np.zeros(images.shape, dtype=bool)
+    pixel_masks[1, 1:3, 2] = pixel_masks[1, 2, 1:4] = True
+    images[1][pixel_masks[1]] = 1e9  # a saturated core in one cadence
+    args = (templates, template_total, np.zeros(4, dtype=int), TMAG, EXPOSURE_TIME)
 
-    table = get_normalized_psf_photometry(
-        images,
-        templates,
-        template_total,
-        np.zeros(4, dtype=int),
-        TMAG,
-        EXPOSURE_TIME,
-        saturated_cadences=saturated,
+    table = get_normalized_psf_photometry(images, *args, pixel_mask=pixel_masks)
+
+    expected_flux = get_expected_total_flux(TMAG, 200.0)
+    np.testing.assert_allclose(
+        table["psf_flux"].to_value(u.electron), expected_flux + 3e5 * (relative_flux - 1)
     )
-
-    for column in table.colnames:
-        assert np.isnan(table[column][1]), column
-        assert np.isfinite(table[column][[0, 2, 3]]).all(), column
+    unmasked = get_normalized_psf_photometry(images, *args)
+    assert unmasked["psf_flux"][1].to_value(u.electron) > 100 * expected_flux
 
 
 def test_get_normalized_psf_photometry_clips_non_positive_flux():
